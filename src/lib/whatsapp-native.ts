@@ -11,7 +11,10 @@ import { browserExecutablePath } from './browser-executable';
 type Client=import('whatsapp-web.js').Client;
 type Session={browser:Browser;page:Page;controller:AbortController;client?:Client;attempted:boolean;ready:boolean;background:boolean;lastQR?:string};
 const sessions=new Map<string,Session>();
+const openings=new Map<string,{controller:AbortController;done:Promise<void>}>();
+const disconnecting=new Map<string,Promise<void>>();
 const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+const activeSession=(id:string,session:Session)=>sessions.get(id)===session&&!session.controller.signal.aborted;
 
 export const backgroundWhatsApp=()=>process.env.WHATSAPP_LOGIN_MODE==='background';
 export const nativeWhatsAppLogin=()=>backgroundWhatsApp()||process.env.WHATSAPP_LOGIN_MODE==='native';
@@ -45,7 +48,7 @@ export function whatsappBrowserArguments(profile:string,background:boolean,inter
   return [`--user-data-dir=${profile}`,'--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-timer-throttling','--disable-renderer-backgrounding',...(background?['--headless=new','--window-size=1365,900',...(process.platform==='linux'?['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']:[])]:[...(!interactive?['--start-minimized']:[]),'--new-window']),'https://web.whatsapp.com/'];
 }
 
-async function openBrowser(id:string,interactive:boolean):Promise<Session>{
+async function openBrowser(id:string,interactive:boolean,onBrowser?:(browser:Browser)=>void):Promise<Session>{
   const profile=nativeProfilePath(id);await mkdir(profile,{recursive:true,mode:0o700});
   const background=backgroundWhatsApp();const puppeteer=await import('puppeteer');
   let endpoint=await nativeBrowserEndpoint(profile);
@@ -68,6 +71,7 @@ async function openBrowser(id:string,interactive:boolean):Promise<Session>{
     await writeFile(path.join(profile,'SmartLeadBrowserMode'),background?'background':'native');
   }
   const browser=await puppeteer.connect({browserWSEndpoint:endpoint,defaultViewport:null});
+  onBrowser?.(browser);
   let page=(await browser.pages()).find(p=>p.url().startsWith('https://web.whatsapp.com/'));
   if(!page)page=await browser.waitForTarget(target=>target.type()==='page'&&target.url().startsWith('https://web.whatsapp.com/'),{timeout:10000}).then(target=>target.page()).catch(()=>null)||undefined;
   if(!page){page=await browser.newPage();await page.goto('https://web.whatsapp.com/',{waitUntil:'domcontentloaded',timeout:60000});}
@@ -83,55 +87,72 @@ async function openBrowser(id:string,interactive:boolean):Promise<Session>{
 }
 
 async function update(id:string,data:Record<string,unknown>){await db.sender.update({where:{id},data}).catch(()=>{});}
+async function updateSession(id:string,session:Session,data:Record<string,unknown>){
+  if(!activeSession(id,session))return {count:0};
+  return db.sender.updateMany({where:{id,status:{notIn:['DISCONNECTED','DISCONNECTING']}},data}).catch(()=>({count:0}));
+}
 
 export class NativeWhatsAppProvider implements WhatsAppProvider {
   constructor(private sender:Sender){}
   async connect({interactive=true}:{interactive?:boolean}={}){
+    await disconnecting.get(this.sender.id);
+    const opening=openings.get(this.sender.id);if(opening)return opening.done;
     const existing=sessions.get(this.sender.id);
     if(existing&&existing.browser.connected&&!existing.page.isClosed()){
       if(!existing.ready)existing.attempted=false;
       if(interactive)await windowState(existing,'normal').catch(()=>{});
-      await update(this.sender.id,{status:existing.ready?'CONNECTED':existing.background&&existing.lastQR?'WAITING_QR':'WAITING_LOGIN',qrCode:existing.ready?null:existing.lastQR||null,lastError:null});
+      await updateSession(this.sender.id,existing,{status:existing.ready?'CONNECTED':existing.background&&existing.lastQR?'WAITING_QR':'WAITING_LOGIN',qrCode:existing.ready?null:existing.lastQR||null,lastError:null});
       return;
     }
-    // Reserve the account in the worker before opening a window; queue jobs are serialized.
-    await update(this.sender.id,{status:'CONNECTING',qrCode:null,lastError:null});
-    try{
-      const session=await openBrowser(this.sender.id,interactive);sessions.set(this.sender.id,session);
+    // Restoration and user commands can overlap; reserve this opening before
+    // awaiting the browser so logout can invalidate it immediately.
+    const attempt:{controller:AbortController;done:Promise<void>;browser?:Browser}={controller:new AbortController(),done:Promise.resolve()};
+    openings.set(this.sender.id,attempt);
+    attempt.done=(async()=>{try{
+      const updated=await db.sender.updateMany({where:{id:this.sender.id,status:{not:'DISCONNECTING'}},data:{status:'CONNECTING',qrCode:null,lastError:null}});
+      if(!updated.count||attempt.controller.signal.aborted)return;
+      const session=await openBrowser(this.sender.id,interactive,browser=>{attempt.browser=browser;});
+      if(attempt.controller.signal.aborted){session.controller.abort();await session.browser.close().catch(()=>{});return;}
+      sessions.set(this.sender.id,session);
       session.browser.once('disconnected',()=>{
-        if(sessions.get(this.sender.id)!==session||session.controller.signal.aborted)return;
+        if(!activeSession(this.sender.id,session))return;
+        void updateSession(this.sender.id,session,{status:'DISCONNECTED',qrCode:null,lastError:'WhatsApp Web was closed. Open it again to resume sending.'});
         session.controller.abort();sessions.delete(this.sender.id);registerWebClient(this.sender.id,null);
-        void update(this.sender.id,{status:'DISCONNECTED',qrCode:null,lastError:'WhatsApp Web was closed. Open it again to resume sending.'});
       });
-      await update(this.sender.id,{status:'WAITING_LOGIN',qrCode:null,lastError:null});
-      void this.watchLogin(session);
-    }catch(error){await update(this.sender.id,{status:'ERROR',qrCode:null,lastError:error instanceof AppError?error.message:'Could not open WhatsApp Web. Please try again.'});throw error;}
+      await updateSession(this.sender.id,session,{status:'WAITING_LOGIN',qrCode:null,lastError:null});
+      if(activeSession(this.sender.id,session))void this.watchLogin(session);
+    }catch(error){
+      if(attempt.controller.signal.aborted){await attempt.browser?.close().catch(()=>{});return;}
+      await db.sender.updateMany({where:{id:this.sender.id,status:{notIn:['DISCONNECTED','DISCONNECTING']}},data:{status:'ERROR',qrCode:null,lastError:error instanceof AppError?error.message:'Could not open WhatsApp Web. Please try again.'}}).catch(()=>{});throw error;
+    }finally{if(openings.get(this.sender.id)===attempt)openings.delete(this.sender.id);}})();
+    return attempt.done;
   }
 
   private async watchLogin(session:Session){
-    while(!session.controller.signal.aborted&&session.browser.connected&&!session.page.isClosed()){
+    while(activeSession(this.sender.id,session)&&session.browser.connected&&!session.page.isClosed()){
       try{
         // Observe only the original page until the phone has approved login.
         const signedIn=await session.page.evaluate(()=>!!document.querySelector('#pane-side, [data-testid="chat-list"], [aria-label="Chat list"]'));
+        if(!activeSession(this.sender.id,session))break;
         if(signedIn&&!session.attempted&&!session.ready){session.attempted=true;await this.attachSender(session);}
         else if(!signedIn&&!session.client&&session.background)await this.captureQR(session);
         else if(!signedIn&&session.client){
           session.client.removeAllListeners();session.client=undefined;session.ready=false;session.attempted=false;registerWebClient(this.sender.id,null);
-          await update(this.sender.id,{status:'WAITING_LOGIN',qrCode:null,lastError:null});
+          await updateSession(this.sender.id,session,{status:'WAITING_LOGIN',qrCode:null,lastError:null});
           await windowState(session,'normal').catch(()=>{});
           await session.page.reload({waitUntil:'domcontentloaded',timeout:60000});
         }
       }catch(error){
-        if(session.controller.signal.aborted)break;
+        if(!activeSession(this.sender.id,session))break;
         console.error(JSON.stringify({event:'native_whatsapp_connection',message:error instanceof Error?error.message.slice(0,800):'Connection unavailable'}));
-        if(session.attempted&&!session.ready){session.client?.removeAllListeners();session.client=undefined;registerWebClient(this.sender.id,null);await update(this.sender.id,{status:'ERROR',lastError:'WhatsApp is open, but automatic sending could not connect. Click Open WhatsApp Web to retry.'});await session.page.reload({waitUntil:'domcontentloaded',timeout:60000}).catch(()=>{});}
+        if(session.attempted&&!session.ready){session.client?.removeAllListeners();session.client=undefined;registerWebClient(this.sender.id,null);await updateSession(this.sender.id,session,{status:'ERROR',lastError:'WhatsApp is open, but automatic sending could not connect. Click Open WhatsApp Web to retry.'});await session.page.reload({waitUntil:'domcontentloaded',timeout:60000}).catch(()=>{});}
       }
       await pause(2000);
     }
     if(sessions.get(this.sender.id)===session&&!session.controller.signal.aborted){
+      await updateSession(this.sender.id,session,{status:'DISCONNECTED',qrCode:null,lastError:'Open WhatsApp Web again to resume sending.'});
       sessions.delete(this.sender.id);registerWebClient(this.sender.id,null);
       await session.browser.disconnect().catch(()=>{});
-      await update(this.sender.id,{status:'DISCONNECTED',qrCode:null,lastError:'Open WhatsApp Web again to resume sending.'});
     }
   }
 
@@ -140,32 +161,34 @@ export class NativeWhatsAppProvider implements WhatsAppProvider {
       const button=[...document.querySelectorAll<HTMLElement>('button, [role="button"]')].find(element=>element.innerText.trim()==='Use here');
       if(button){button.click();return true;}return false;
     });
-    if(switched)return;
+    if(switched||!activeSession(this.sender.id,session))return;
     // Display the live QR canvas drawn by the original website. No alternative
     // QR payload or messaging SDK is injected into the login page.
     const canvas=await session.page.$('[data-ref] canvas, canvas[aria-label*="QR" i]');
     if(!canvas)return;
     try{
       const qr=await canvas.evaluate(element=>(element as HTMLCanvasElement).toDataURL('image/png'));
-      if(qr!==session.lastQR){session.lastQR=qr;await update(this.sender.id,{status:'WAITING_QR',qrCode:qr,lastError:null});}
+      if(activeSession(this.sender.id,session)&&qr!==session.lastQR){session.lastQR=qr;await updateSession(this.sender.id,session,{status:'WAITING_QR',qrCode:qr,lastError:null});}
     }finally{await canvas.dispose();}
   }
 
   private async attachSender(session:Session){
-    await update(this.sender.id,{status:'CONNECTING',qrCode:null,lastError:null});
+    if(!(await updateSession(this.sender.id,session,{status:'CONNECTING',qrCode:null,lastError:null})).count)return;
     const mod=await import('whatsapp-web.js');const {Client}=mod.default||mod;
+    if(!activeSession(this.sender.id,session))return;
     const client=new Client({userAgent:false as unknown as string,webVersionCache:{type:'none'}});
     session.client=client;
     // Attach to the SAME already signed-in page. Client.initialize() would open a
     // second login tab and override its browser identity, so it is not called here.
     Object.assign(client,{pupBrowser:session.browser,pupPage:session.page});
     client.on('ready',()=>{
-      if(session.controller.signal.aborted||session.ready)return;
+      if(!activeSession(this.sender.id,session)||session.client!==client||session.ready)return;
       session.ready=true;registerWebClient(this.sender.id,client);
-      void update(this.sender.id,{status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null}).then(async()=>{await windowState(session,'minimized').catch(()=>{});await new WebWhatsAppProvider(this.sender).reconcileMessages().catch(()=>{});await this.refreshContacts().catch(()=>{});});
+      void updateSession(this.sender.id,session,{status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null}).then(async result=>{if(!result.count||!activeSession(this.sender.id,session))return;await windowState(session,'minimized').catch(()=>{});await new WebWhatsAppProvider(this.sender).reconcileMessages().catch(()=>{});await this.refreshContacts().catch(()=>{});});
     });
-    client.on('disconnected',()=>{session.ready=false;registerWebClient(this.sender.id,null);void update(this.sender.id,{status:'DISCONNECTED',qrCode:null});});
+    client.on('disconnected',()=>{if(!activeSession(this.sender.id,session)||session.client!==client)return;session.ready=false;registerWebClient(this.sender.id,null);void updateSession(this.sender.id,session,{status:'DISCONNECTED',qrCode:null});});
     await (client as Client&{inject():Promise<void>}).inject();
+    if(!activeSession(this.sender.id,session))return;
     // Login completed before the SDK was attached; replay the already synced state.
     await session.page.evaluate(async()=>{
       const app=window as unknown as {require:(name:string)=>{Socket:{hasSynced:boolean}};onAppStateHasSyncedEvent?:()=>Promise<void>};
@@ -174,10 +197,20 @@ export class NativeWhatsAppProvider implements WhatsAppProvider {
   }
 
   async disconnect(){
+    const pending=disconnecting.get(this.sender.id);if(pending)return pending;
+    const opening=openings.get(this.sender.id);opening?.controller.abort();
     const session=sessions.get(this.sender.id);
-    if(session){session.controller.abort();sessions.delete(this.sender.id);registerWebClient(this.sender.id,null);if(session.client)await session.client.logout().catch(()=>{});await session.browser.close().catch(()=>{});}
-    await db.setting.deleteMany({where:{key:`whatsapp-contacts:${this.sender.id}`}});
-    await update(this.sender.id,{status:'DISCONNECTED',qrCode:null,lastError:null});
+    if(session){session.controller.abort();session.client?.removeAllListeners();sessions.delete(this.sender.id);registerWebClient(this.sender.id,null);}
+    const work=(async()=>{
+      // Keep the logout pending until a late opening has closed its browser.
+      // A new login must not attach to the browser being shut down.
+      await opening?.done.catch(()=>{});
+      if(session){if(session.client)await session.client.logout().catch(()=>{});await session.browser.close().catch(()=>{});}
+      await db.setting.deleteMany({where:{key:`whatsapp-contacts:${this.sender.id}`}});
+      await update(this.sender.id,{status:'DISCONNECTED',qrCode:null,lastError:null});
+    })();
+    disconnecting.set(this.sender.id,work);
+    try{await work;}finally{if(disconnecting.get(this.sender.id)===work)disconnecting.delete(this.sender.id);}
   }
   async getConnectionStatus(){const session=sessions.get(this.sender.id);return session?.ready?new WebWhatsAppProvider(this.sender).getConnectionStatus():session?'WAITING_LOGIN':'DISCONNECTED';}
   async getQRCode(){return backgroundWhatsApp()?(await db.sender.findUniqueOrThrow({where:{id:this.sender.id}})).qrCode:null;}
@@ -188,6 +221,8 @@ export class NativeWhatsAppProvider implements WhatsAppProvider {
 }
 
 export async function detachNativeWhatsApp({closeBackground=false}={}){
+  const pending=[...openings.values()];for(const opening of pending)opening.controller.abort();
+  await Promise.allSettled(pending.map(opening=>opening.done));
   for(const [id,session] of sessions){session.controller.abort();session.client?.removeAllListeners();registerWebClient(id,null);if(closeBackground&&session.background)await session.browser.close().catch(()=>{});else await session.browser.disconnect().catch(()=>{});}
   sessions.clear();
 }

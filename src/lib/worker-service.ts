@@ -47,12 +47,6 @@ export function startWorkerService({closeDatabase=false}={}){
       // Only the lease owner probes/opens browsers; standby web instances do not.
       stage='browser';
       if(!isDemo()&&!socketWhatsApp())await verifyWorkerBrowser();
-      stage='restore';
-      for(const sender of await db.sender.findMany({where:{provider:'WEB',status:{in:['CONNECTED','CONNECTING','WAITING_QR','WAITING_LOGIN']}}})){
-        if(stopping())break;
-        await whatsappProvider(sender).connect({interactive:false});
-      }
-      if(stopping())return;
       stage='readiness';
       // Serialize with an in-flight renewal so both compare the latest lease value.
       clearInterval(heartbeatTimer);
@@ -61,7 +55,6 @@ export function startWorkerService({closeDatabase=false}={}){
       if(!await lease.markReady())throw new Error('Worker lease lost');
       heartbeatTimer=setInterval(heartbeat,10000);
       await db.setting.deleteMany({where:{key:'simple:worker-error'}});
-      if(!isDemo()){await recoverSheetOutputs();await recoverUnavailableSheetWrites();}
       console.log('SmartLead worker started. Automation jobs are stored in the application database.');
       let maintainedAt=0;
       const loop=async(name:string,task:()=>Promise<unknown>,interval:number)=>{
@@ -74,9 +67,35 @@ export function startWorkerService({closeDatabase=false}={}){
           if(!stopping())await pause(interval);
         }
       };
-      // Sheet downloads and history/writeback work cannot hold up ready sends.
+      const restore=async()=>{
+        const statuses=['CONNECTED','CONNECTING','WAITING_QR','WAITING_LOGIN',...(socketWhatsApp()?['ERROR']:[])];
+        const senders=await db.sender.findMany({where:{provider:'WEB',status:{in:statuses}},select:{id:true}});
+        await Promise.all(senders.map(async({id})=>{
+          if(stopping())return;
+          try{
+            // A logout requested during startup takes precedence over restoring
+            // the saved session, including commands waiting for this lease.
+            const [sender,logout]=await Promise.all([
+              db.sender.findUnique({where:{id}}),
+              db.job.findFirst({where:{entityId:id,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}}),
+            ]);
+            if(stopping()||!sender||!statuses.includes(sender.status)||logout)return;
+            if(sender.status==='ERROR'&&!await db.setting.findUnique({where:{key:`whatsapp-socket-auth:${id}:creds`},select:{key:true}}))return;
+            if(stopping())return;
+            await whatsappProvider(sender).connect({interactive:false});
+          }catch(error){
+            if(databaseFailure(error))throw error;
+            console.error(JSON.stringify({level:'error',event:'whatsapp_restore_failed'}));
+          }
+        }));
+      };
+      // Restoring one account, opening a session, or sending a message must not
+      // hold up logout commands or the rest of the worker.
       const loops=[
-        loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['CONNECT','DISCONNECT','ASSIGN','SEND','NOTIFY','TEST_FLOW']),WORKER_IDLE_MS),
+        socketWhatsApp()?loop('restore',restore,15000):restore(),
+        loop('connect',()=>drainJobs(10,0,undefined,()=>!stopping(),['CONNECT']),WORKER_IDLE_MS),
+        loop('disconnect',()=>drainJobs(10,0,undefined,()=>!stopping(),['DISCONNECT']),WORKER_IDLE_MS),
+        loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['ASSIGN','SEND','NOTIFY','TEST_FLOW']),WORKER_IDLE_MS),
         loop('sheets',async()=>{
           const maintenance=Date.now()-maintainedAt>=60000;
           await scheduleJobs(isDemo(),maintenance);if(maintenance)maintainedAt=Date.now();
@@ -85,6 +104,7 @@ export function startWorkerService({closeDatabase=false}={}){
         loop('writeback',()=>drainJobs(10,0,undefined,()=>!stopping(),['WRITEBACK']),250),
         loop('contacts',()=>drainJobs(5,0,undefined,()=>!stopping(),['CONTACTS']),1000),
         loop('temporary-storage',()=>maintainTemporaryStorage(),5000),
+        (async()=>{if(!isDemo()){await recoverSheetOutputs();await recoverUnavailableSheetWrites();}})(),
       ];
       try{await Promise.all(loops);}catch(error){controller.abort();await Promise.allSettled(loops);throw error;}
     }finally{clearInterval(heartbeatTimer);await renewing;}

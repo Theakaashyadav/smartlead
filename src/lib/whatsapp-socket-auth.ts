@@ -7,6 +7,7 @@ export async function socketAuthState(senderId: string) {
   const prefix = `whatsapp-socket-auth:${senderId}:`;
   const keyName = (type: string, id: string) => `${prefix}${type}:${hash(id)}`;
   let writes = Promise.resolve();
+  let active = true;
   const serialize = (value: unknown) => JSON.stringify(value, BufferJSON.replacer);
   const decode = (value: unknown): any => {
     try {
@@ -18,7 +19,7 @@ export async function socketAuthState(senderId: string) {
   };
   const write = (task: () => Promise<void>) => {
     // Keep failures sticky: continuing after losing a Signal key can corrupt a session.
-    writes = writes.then(task);
+    writes = writes.then(async () => { if (active) await task(); });
     return writes;
   };
   const save = async (key: string, json: string) => {
@@ -63,6 +64,9 @@ export async function socketAuthState(senderId: string) {
       return write(() => save(`${prefix}creds`, json));
     },
     flush: () => writes,
+    // A cancelled socket may finish protocol work after logout. Ignore its
+    // queued and future writes so it cannot recreate the deleted identity.
+    dispose() { active = false; },
   };
 }
 

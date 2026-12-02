@@ -102,6 +102,25 @@ describe('WhatsApp QR login without Chromium',()=>{
     await vi.waitFor(async()=>expect((await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).status).toBe('WAITING_QR'));
     expect(await f.provider.getQRCode()).toMatch(/^data:image\/png;base64,/);
   });
+  it('restarts a stalled login with its saved identity and ignores the retired socket',async()=>{
+    const timers=vi.spyOn(globalThis,'setTimeout');const f=await fixture();
+    const deadline=timers.mock.calls.find(call=>call[1]===60000);
+    expect(deadline).toBeDefined();(deadline![0] as ()=>void)();
+    f.socket.ev.emit('connection.update',{qr:'stale-qr',connection:'open'});
+    expect(f.socket.end).toHaveBeenCalledOnce();
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2),{timeout:3000});
+    const restored=mocks.instances[1];
+    expect(restored.options.auth.creds.noiseKey).toEqual(f.socket.options.auth.creds.noiseKey);
+    restored.ev.emit('creds.update',{registered:true});restored.ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTED',qrCode:null}));
+  });
+  it('does not overwrite a pending logout when WhatsApp finishes connecting',async()=>{
+    const f=await fixture();await db.sender.update({where:{id:f.sender.id},data:{status:'DISCONNECTING'}});
+    f.socket.ev.emit('connection.update',{connection:'open'});
+    await f.provider.connect();
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'DISCONNECTING'});
+    expect(await f.provider.getConnectionStatus()).toBe('DISCONNECTED');
+  });
   it('stores contact updates without including groups or the linked account itself',async()=>{
     const f=await linked();
     f.socket.ev.emit('contacts.upsert',[{id:'919876543211@s.whatsapp.net',name:'First'},{id:'123@g.us',name:'Group'},{id:f.socket.user.id,name:'Self'},{id:'123@lid',name:'Second'}]);
@@ -181,6 +200,45 @@ describe('WhatsApp QR login without Chromium',()=>{
     await f.provider.connect();expect(mocks.instances[1].options.auth.creds.registered).toBe(true);
     expect(mocks.instances[1].options.auth.creds.noiseKey).toEqual(f.socket.options.auth.creds.noiseKey);
   });
+  it('preserves queued authentication on shutdown and fences late writes from the stopped socket',async()=>{
+    const f=await linked();
+    const queued=f.socket.options.auth.keys.set({session:{saved:Buffer.from('saved-session')}});
+    await closeSocketWhatsApp();await queued;
+    await f.socket.options.auth.keys.set({session:{late:Buffer.from('late-session')}});
+    const restored=await socketAuthState(f.sender.id);
+    expect(await restored.state.keys.get('session',['saved','late'])).toEqual({saved:Buffer.from('saved-session')});
+  });
+  it('waits for a remotely logged-out identity to clear before linking a new session',async()=>{
+    const f=await linked();const remove=db.setting.deleteMany.bind(db.setting);
+    let release!:()=>void;const blocked=new Promise<void>(resolve=>{release=resolve;});let clearing=false;
+    vi.spyOn(db.setting,'deleteMany').mockImplementation((input:any)=>{
+      if(input.where?.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
+      return remove(input);
+    });
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});
+    await vi.waitFor(()=>expect(clearing).toBe(true));
+    const connecting=f.provider.connect();
+    try{expect(mocks.make).toHaveBeenCalledOnce();}finally{release();await connecting;}
+    expect(mocks.make).toHaveBeenCalledTimes(2);
+    expect(mocks.instances[1].options.auth.creds.registered).toBe(false);
+    expect(mocks.instances[1].options.auth.creds.noiseKey).not.toEqual(f.socket.options.auth.creds.noiseKey);
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTING'});
+  });
+  it('finishes explicit logout requested during remote logout cleanup',async()=>{
+    const f=await linked();const remove=db.setting.deleteMany.bind(db.setting);
+    let release!:()=>void;const blocked=new Promise<void>(resolve=>{release=resolve;});let clearing=false;
+    vi.spyOn(db.setting,'deleteMany').mockImplementation((input:any)=>{
+      if(input.where?.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
+      return remove(input);
+    });
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});
+    await vi.waitFor(()=>expect(clearing).toBe(true));
+    await db.sender.update({where:{id:f.sender.id},data:{status:'DISCONNECTING'}});
+    const disconnect=f.provider.disconnect();
+    release();await disconnect;
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'DISCONNECTED',qrCode:null,lastError:null});
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}}})).toBe(0);
+  });
   it('reconnects after pairing requires a restart, and ignores events from the old socket',async()=>{
     const f=await linked();f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:515}}}});
     await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2));
@@ -193,6 +251,48 @@ describe('WhatsApp QR login without Chromium',()=>{
     await f.provider.disconnect();expect(f.socket.logout).toHaveBeenCalledOnce();
     expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}}})).toBe(0);
     expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:another-account:'}}})).toBe(1);
+  });
+  it('does not restore a stale connected sender snapshot after logout has completed',async()=>{
+    const f=await linked();const snapshot=await db.sender.findUniqueOrThrow({where:{id:f.sender.id}});
+    await f.provider.disconnect();
+    await new SocketWhatsAppProvider(snapshot).connect({interactive:false});
+    expect(mocks.make).toHaveBeenCalledOnce();
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'DISCONNECTED'});
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}}})).toBe(0);
+    await f.provider.connect();expect(mocks.make).toHaveBeenCalledTimes(2);
+  });
+  it('logs out while the unlink request and contact synchronization are stalled',async()=>{
+    const f=await linked();let finishContact!:(phone:string)=>void,finishLogout!:()=>void;
+    f.socket.signalRepository.lidMapping.getPNForLID.mockImplementation(()=>new Promise<string>(resolve=>{finishContact=resolve;}));
+    f.socket.logout.mockImplementation(()=>new Promise<void>(resolve=>{finishLogout=resolve;}));
+    f.socket.ev.emit('contacts.upsert',[{id:'123@lid',name:'Blocked contact'}]);
+    await vi.waitFor(()=>expect(f.socket.signalRepository.lidMapping.getPNForLID).toHaveBeenCalled());
+    try{
+      const disconnect=f.provider.disconnect();
+      await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'DISCONNECTED'}));
+      await disconnect;expect(f.socket.end).toHaveBeenCalledOnce();
+      await f.socket.options.auth.keys.set({session:{late:Buffer.from('late-write')}});
+      expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}}})).toBe(0);
+      await f.provider.connect();expect(mocks.instances[1].options.auth.creds.registered).toBe(false);
+    }finally{finishContact('919876543212@s.whatsapp.net');finishLogout();}
+  });
+  it('cancels an opening session before its saved authentication has loaded',async()=>{
+    const sender=await db.sender.create({data:{organizationId:'legacy',name:'Opening account',provider:'WEB'}});
+    const provider=new SocketWhatsAppProvider(sender);
+    const find=db.setting.findUnique.bind(db.setting);let resume!:(value:null)=>void;
+    const pending=new Promise<null>(resolve=>{resume=resolve;});let reading=false;
+    vi.spyOn(db.setting,'findUnique').mockImplementation((input:any)=>{
+      if(input.where.key===`whatsapp-socket-auth:${sender.id}:creds`){reading=true;return pending as any;}
+      return find(input);
+    });
+    const opening=provider.connect();
+    await vi.waitFor(()=>expect(reading).toBe(true));
+    try{
+      await provider.disconnect();
+      expect(await db.sender.findUniqueOrThrow({where:{id:sender.id}})).toMatchObject({status:'DISCONNECTED'});
+    }finally{resume(null);await opening;}
+    expect(mocks.make).not.toHaveBeenCalled();
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${sender.id}:`}}})).toBe(0);
   });
   it('imports public sheet leads, rotates recipients, and submits each lead once through the new connection',async()=>{
     const f=await linked();const data=await source(f.sender.id);

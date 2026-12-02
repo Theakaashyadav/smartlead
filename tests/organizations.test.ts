@@ -11,11 +11,11 @@ import { db } from '@/lib/db';
 import { registerOrganization, organizationSettingKey } from '@/lib/organizations';
 import { simpleAction } from '@/lib/simple';
 import { employeeScope, leadScope, sheetScope } from '@/lib/permissions';
-import { allowedStatuses, assignLead, dispatchMessage, enqueue } from '@/lib/engine';
+import { allowedStatuses, assignLead, dispatchMessage, enqueue, processJob } from '@/lib/engine';
 import { googleToken } from '@/lib/google';
 import { encrypt, verifyPassword } from '@/lib/security';
 import { DEFAULT_TEMPLATE } from '@/lib/validation';
-import { DemoWhatsAppProvider } from '@/lib/whatsapp';
+import { DemoWhatsAppProvider, WebWhatsAppProvider } from '@/lib/whatsapp';
 
 const password='SeparateWorkspace!2026';
 async function request(route:string,method='GET',body?:unknown){
@@ -128,6 +128,77 @@ describe('separate organisation accounts',()=>{
     }
     const state=await (await request('simple/state')).json();
     expect(state.data).toMatchObject({workerRunning:false,workerMessage:expect.stringContaining('Start SmartLead.cmd')});
+  });
+  it('queues logout while the worker is offline and cancels older connection retries only for this organisation',async()=>{
+    const f=await fixture();
+    await db.sender.update({where:{id:f.senderA.id},data:{status:'CONNECTING'}});
+    const connect=await enqueue(db,'CONNECT',f.senderA.id,'stuck-connect');
+    const contacts=await enqueue(db,'CONTACTS',f.senderA.id,'old-contacts');
+    const foreign=await enqueue(db,'CONNECT',f.senderB.id,'other-connect');
+    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a)).toEqual({disconnecting:true});
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'DISCONNECTING',qrCode:null,lastError:null});
+    expect(await db.job.count({where:{id:{in:[connect.id,contacts.id]},status:'COMPLETED'}})).toBe(2);
+    expect(await db.job.findUniqueOrThrow({where:{id:foreign.id}})).toMatchObject({status:'PENDING'});
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.senderB.id}})).toMatchObject({status:'CONNECTED',qrCode:'two-qr'});
+    await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a);
+    expect(await db.job.count({where:{entityId:f.senderA.id,type:'DISCONNECT',status:'PENDING'}})).toBe(1);
+  });
+  it('finishes logout before accepting a fresh login and ignores a stale connection job',async()=>{
+    const f=await fixture();
+    await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
+    await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a);
+    await expect(simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a)).rejects.toMatchObject({status:409,code:'WHATSAPP_LOGOUT_PENDING'});
+    const connect=vi.spyOn(WebWhatsAppProvider.prototype,'connect').mockResolvedValue(undefined);
+    const stale=await enqueue(db,'CONNECT',f.senderA.id,'late-stale-connect');
+    await processJob(stale.id);expect(connect).not.toHaveBeenCalled();
+    const disconnect=vi.spyOn(WebWhatsAppProvider.prototype,'disconnect').mockImplementation(async()=>{await db.sender.update({where:{id:f.senderA.id},data:{status:'DISCONNECTED',qrCode:null}});});
+    const logout=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'DISCONNECT',status:'PENDING'}});
+    await processJob(logout.id);expect(disconnect).toHaveBeenCalledOnce();
+    expect(await simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a)).toEqual({connecting:true});
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'CONNECTING',qrCode:null});
+    expect(await db.job.count({where:{entityId:f.senderA.id,type:'CONNECT',status:'PENDING'}})).toBe(1);
+  });
+  it('does not restore a logging-out status when the provider has already finished a repeated logout',async()=>{
+    const f=await fixture();
+    await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a);
+    const logout=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'DISCONNECT'}});
+    await db.job.update({where:{id:logout.id},data:{status:'PROCESSING'}});
+    await db.sender.update({where:{id:f.senderA.id},data:{status:'DISCONNECTED'}});
+    await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a);
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'DISCONNECTED'});
+    expect(await db.job.count({where:{entityId:f.senderA.id,type:'DISCONNECT'}})).toBe(1);
+  });
+  it('reserves an initial account reset before its first connection has created a sender',async()=>{
+    const owner=await registerOrganization({name:'Owner',organizationName:'Agency',email:'first@example.test',password});
+    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),owner)).toEqual({disconnecting:true});
+    const sender=await db.sender.findFirstOrThrow({where:{organizationId:owner.organizationId}});
+    expect(sender).toMatchObject({id:`smartlead-web-${owner.organizationId}`,status:'DISCONNECTING',qrCode:null});
+    await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
+    await expect(simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),owner)).rejects.toMatchObject({code:'WHATSAPP_LOGOUT_PENDING'});
+    expect(await db.job.count({where:{entityId:sender.id,type:'CONNECT'}})).toBe(0);
+  });
+  it('queues a fresh connection immediately after canceling the previous attempt',async()=>{
+    const f=await fixture();await db.sender.update({where:{id:f.senderA.id},data:{status:'ERROR'}});
+    await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
+    await simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a);
+    const old=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'CONNECT'}});
+    await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a);
+    vi.spyOn(WebWhatsAppProvider.prototype,'disconnect').mockImplementation(async()=>{await db.sender.update({where:{id:f.senderA.id},data:{status:'DISCONNECTED'}});});
+    const logout=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'DISCONNECT'}});await processJob(logout.id);
+    await simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a);
+    const fresh=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'CONNECT',status:'PENDING'}});
+    expect(fresh.id).not.toBe(old.id);
+    expect(await db.job.findUniqueOrThrow({where:{id:old.id}})).toMatchObject({status:'COMPLETED'});
+  });
+  it('allows offline logout through the management API and blocks login until its reset completes',async()=>{
+    const f=await fixture();await request('auth/login','POST',{email:f.a.email,password});
+    vi.stubEnv('DEMO_MODE','false');
+    expect((await request(`whatsapp/${f.senderA.id}/disconnect`,'POST')).status).toBe(200);
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'DISCONNECTING',qrCode:null});
+    await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
+    const response=await request(`whatsapp/${f.senderA.id}/connect`,'POST');
+    expect(response.status).toBe(409);expect((await response.json()).error.code).toBe('WHATSAPP_LOGOUT_PENDING');
+    expect(await db.job.count({where:{entityId:f.senderA.id,type:'CONNECT',status:'PENDING'}})).toBe(0);
   });
   it('gives hosted users server instructions and blocks the management connection API when offline',async()=>{
     const f=await fixture();await request('auth/login','POST',{email:f.a.email,password});

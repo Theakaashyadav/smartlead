@@ -151,7 +151,8 @@ test('login opens two connection cards and the real local connection pages',asyn
   const connection=await (await page.request.get('/api/simple/state')).json();
   if(connection.data.whatsappLoginMode==='background'||connection.data.whatsappLoginMode==='qr'){
     await expect(page.getByRole('button',{name:'Open WhatsApp Web',exact:true})).toHaveCount(0);
-    await expect(page.getByRole('button',{name:/^(Connect WhatsApp|Disconnect account|Waiting for scan|Try again)$/})).toBeVisible();
+    if(connection.data.account?.status==='CONNECTED')await expect(page.getByRole('button',{name:'Log out of WhatsApp',exact:true})).toBeVisible();
+    else await expect(page.getByRole('button',{name:/^(Connect WhatsApp|Waiting for scan|Try again)$/})).toBeVisible();
     await expect(page.getByText('Keep it open.',{exact:false})).toHaveCount(0);
   }else{
     await expect(page.getByRole('button',{name:'Open WhatsApp Web',exact:true})).toBeVisible();

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { db } from './db';
 import { AppError, audit, encrypt, opaqueToken, safeUser } from './security';
-import { enqueue, refreshSimpleQueuedMessages, restartUnsentSheetLeads, synchronizeSheet, transaction, updateLeadSheetNow } from './engine';
+import { assertWhatsAppLoginAvailable, enqueue, refreshSimpleQueuedMessages, requestWhatsAppDisconnect, restartUnsentSheetLeads, synchronizeSheet, transaction, updateLeadSheetNow } from './engine';
 import { inspectSpreadsheet, sheetProvider, verifyGoogleSheetEditor, type SheetProvider, type SourceRow } from './google';
 import { attachAuthorizedSheet, googleOAuthConfiguration, startGoogleAuthorization } from './google-oauth';
 import { requiredWhatsappDestinationSchema, projectNameSchema, whatsappDestinationSchema } from './validation';
@@ -69,17 +69,21 @@ export async function simpleAction(path:string[],method:string,request:Request,u
     await requireWhatsAppWorker();
     const id=`smartlead-web-${organizationId}`;
     const account=await simpleSender(organizationId);
-    if(!nativeWhatsAppLogin()&&account?.status==='CONNECTED')return {connecting:false};
-    if(account?.status==='WAITING_QR'&&account.qrCode)return {connecting:true};
-    await transaction(async tx=>{
-      const sender=account||await tx.sender.upsert({where:{id},create:{id,organizationId,name:'My WhatsApp',provider:'WEB'},update:{}});
+    return transaction(async tx=>{
+      const sender=account?await tx.sender.findUniqueOrThrow({where:{id:account.id}}):await tx.sender.upsert({where:{id},create:{id,organizationId,name:'My WhatsApp',provider:'WEB'},update:{}});
+      await assertWhatsAppLoginAvailable(tx,sender.id);
+      if(!nativeWhatsAppLogin()&&sender.status==='CONNECTED')return {connecting:false};
+      if(sender.status==='WAITING_QR'&&sender.qrCode)return {connecting:true};
       if(sender.status!=='CONNECTED')await tx.sender.update({where:{id:sender.id},data:{status:'CONNECTING',lastError:null,qrCode:null}});
-      await enqueue(tx,'CONNECT',sender.id,`simple:connect:${sender.id}:${Math.floor(Date.now()/10000)}`);
-    });return {connecting:true};
+      await enqueue(tx,'CONNECT',sender.id,`simple:connect:${sender.id}:${opaqueToken()}`);
+      return {connecting:true};
+    });
   }
   if(route==='whatsapp/disconnect'&&method==='POST'){
-    const account=await simpleSender(organizationId);if(!account)return {disconnected:true};
-    await enqueue(db,'DISCONNECT',account.id,`simple:disconnect:${account.id}:${opaqueToken()}`);return {disconnected:true};
+    // Reserve the same identity as connect, including when its first request
+    // has not created the account yet. Logout can then cancel that attempt.
+    const account=await simpleSender(organizationId)||await db.sender.upsert({where:{id:`smartlead-web-${organizationId}`},create:{id:`smartlead-web-${organizationId}`,organizationId,name:'My WhatsApp',provider:'WEB'},update:{}});
+    await requestWhatsAppDisconnect(account.id);return {disconnecting:true};
   }
   if(route==='contacts'&&method==='GET'){
     const account=await simpleSender(organizationId);if(account?.status!=='CONNECTED')return {contacts:[],updatedAt:null};

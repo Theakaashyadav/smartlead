@@ -157,6 +157,8 @@ The hosted installation runs the website, WhatsApp connection, sheet polling, au
 
 **Managed hosting without a VPS:** use `WHATSAPP_LOGIN_MODE=socket` (the default). This uses the Baileys WhatsApp connection to provide QR login and sending directly from Node.js without Chromium. The QR connection was verified on this Hostinger account independently of the application. Accounts must be linked once through this transport; existing browser profiles cannot be converted. Credentials and Signal keys are encrypted in MongoDB and restored after a worker restart. Preserve `ENCRYPTION_KEY`. Contacts arrive during WhatsApp synchronization; missing recipients can be added by phone number.
 
+The worker keeps the linked account connected independently of dashboard visits and automatically recovers interrupted socket sessions using their saved credentials. A stalled login retries after 60 seconds. **Log out of WhatsApp** stays available while connecting or waiting for a QR scan; it cancels older connection attempts and clears the saved session before allowing a new login. If the worker is offline, logout is saved and completes when the service restarts. Keep the hosting worker running for continuous connection and delivery.
+
 Google Sheets imports, recipient rotation, sending, delivery updates and feedback run without a local PC. New sheet connections use Apps Script. Socket WhatsApp login and sheet updates need no hosted browser. Existing public connections keep importing until their Apps Script is connected.
 
 ### Managed Hostinger Node.js deployment

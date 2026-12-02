@@ -14,13 +14,15 @@ import { redactSessionLogs } from './session-log-redaction';
 type Session = {
   id: string; stopped: boolean; connected: boolean; attempts: number;
   auth?: Awaited<ReturnType<typeof socketAuthState>>; socket?: WASocket;
-  opening?: Promise<void>; retry?: ReturnType<typeof setTimeout>;
+  opening?: Promise<void>; retry?: ReturnType<typeof setTimeout>; deadline?: ReturnType<typeof setTimeout>;
   events: Promise<void>; background: Promise<void>; warming?: Promise<void>;
   contacts: Map<string, WhatsAppContact>; recipients: Map<string, { jid: string; expiresAt: number }>;
   recentMessages: Map<string,{body:string;expiresAt:number}>;
   pendingContacts: Map<string, Partial<Contact>>; contactMappings: Map<string,string>; namesHydrated: boolean; refreshingContacts?: Promise<void>;
 };
 const sessions = new Map<string, Session>();
+const disconnecting = new Map<string, Promise<void>>();
+const CONNECTION_TIMEOUT_MS = 60000;
 const logger = pino({ level: 'silent' });
 const providerId = (senderId: string, id: string) => `socket:${senderId}:${id}`;
 const phoneFromJid = (jid?: string | null) => {
@@ -35,17 +37,22 @@ const ownParticipant = (session: Session, participant: Partial<Contact>) => {
   return [participant.id, participant.lid, participant.phoneNumber].some(jid => !!jid && own.includes(normalizedUser(jid)));
 };
 const update = (id: string, data: Record<string, unknown>) => db.sender.update({ where: { id }, data });
+const updateSession = (session: Session, data: Record<string, unknown>) => {
+  if (session.stopped || sessions.get(session.id) !== session) return Promise.resolve({ count: 0 });
+  return db.sender.updateMany({ where: { id: session.id, status: { not: 'DISCONNECTING' } }, data });
+};
 
 async function fail(session: Session) {
-  session.stopped = true; session.connected = false; clearTimeout(session.retry);
+  session.stopped = true; session.connected = false; clearTimeout(session.retry); clearTimeout(session.deadline);
   session.socket?.end(new Error('WhatsApp connection stopped'));
   if (sessions.get(session.id) !== session) return;
   sessions.delete(session.id);
   console.error(JSON.stringify({ event: 'whatsapp_socket_failed', reason: 'CONNECTION_OR_STORAGE' }));
-  await update(session.id, { status: 'ERROR', qrCode: null, lastError: 'The WhatsApp connection stopped. Check the server database connection, then try again.' }).catch(() => {});
+  await db.sender.updateMany({ where: { id: session.id, status: { not: 'DISCONNECTING' } }, data: { status: 'ERROR', qrCode: null, lastError: 'The WhatsApp connection stopped. Check the server database connection, then try again.' } }).catch(() => {});
 }
 
 async function saveContacts(session: Session, contacts: Partial<Contact>[]) {
+  if (session.stopped) return;
   for (const contact of contacts) {
     const id=contact.id||contact.lid||contact.phoneNumber;
     if(!id||(!id.endsWith('@lid')&&!phoneFromJid(contact.phoneNumber||id)))continue;
@@ -64,7 +71,7 @@ async function saveContacts(session: Session, contacts: Partial<Contact>[]) {
   }
   const key = `whatsapp-contacts:${session.id}`;
   const value = { contacts: [...session.contacts.values()].sort((a, b) => a.name.localeCompare(b.name)), pendingContacts:[...session.pendingContacts.values()],nameSyncVersion:session.namesHydrated?2:1,updatedAt: new Date().toISOString(), error: null };
-  await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+  if (!session.stopped) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
 }
 
 async function saveGroups(session: Session, groups: Partial<GroupMetadata>[], replace = false) {
@@ -142,7 +149,11 @@ async function open(session: Session) {
   redactSessionLogs();
   const { default: makeWASocket, DisconnectReason } = await import('baileys');
   if (session.stopped) return;
-  session.auth ||= await socketAuthState(session.id);
+  if (!session.auth) {
+    const auth = await socketAuthState(session.id);
+    if (session.stopped) { auth.dispose(); return; }
+    session.auth = auth;
+  }
   await session.auth.saveCreds();
   if (session.stopped) return;
   const socket = makeWASocket({
@@ -158,6 +169,23 @@ async function open(session: Session) {
     },
   });
   session.socket = socket;
+  const armDeadline = () => {
+    clearTimeout(session.deadline);
+    session.deadline = setTimeout(() => {
+      if (session.stopped || session.socket !== socket || session.connected) return;
+      // The websocket can open while login/bootstrap stalls. The transport's
+      // connectTimeout does not cover that state, so retire it and restore auth.
+      session.socket = undefined;
+      socket.end(new Error('WhatsApp login timed out'));
+      void updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: 'WhatsApp is taking longer than expected. Reconnecting automatically; you can also log out and link again.' }).catch(() => fail(session));
+      session.retry = setTimeout(() => {
+        if (!session.stopped) void open(session).catch(() => fail(session));
+      }, 1000);
+      session.retry.unref();
+    }, CONNECTION_TIMEOUT_MS);
+    session.deadline.unref();
+  };
+  armDeadline();
   const handle = (task: () => Promise<void>, background = false) => {
     const lane = background ? 'background' : 'events';
     session[lane] = session[lane].then(async () => {
@@ -189,19 +217,28 @@ async function open(session: Session) {
   socket.ev.on('messages.upsert', event => handle(() => reconcile(session, event.messages), true));
   socket.ev.on('connection.update', event => {
     if (session.socket === socket && event.connection === 'close') session.connected = false;
+    if (!session.stopped && session.socket === socket && event.isNewLogin) armDeadline();
     handle(async () => {
     if (event.qr) {
+      clearTimeout(session.deadline);
       const qrCode = await QRCode.toDataURL(event.qr, { width: 264, margin: 2 });
-      await update(session.id, { status: 'WAITING_QR', qrCode, lastError: null });
+      if (session.stopped || session.socket !== socket) return;
+      await updateSession(session, { status: 'WAITING_QR', qrCode, lastError: null });
     }
     if (event.connection === 'open') {
-      await session.auth!.saveCreds(); session.connected = true; session.attempts = 0;
-      await update(session.id, { status: 'CONNECTED', qrCode: null, phone: phoneFromJid(socket.user?.id), lastConnectedAt: new Date(), lastError: null });
-      await wakePendingSends(session);
+      clearTimeout(session.deadline);
+      await session.auth!.saveCreds();
+      if (session.stopped || session.socket !== socket) return;
+      const updated = await updateSession(session, { status: 'CONNECTED', qrCode: null, phone: phoneFromJid(socket.user?.id), lastConnectedAt: new Date(), lastError: null });
+      if (!updated.count || session.stopped || session.socket !== socket) return;
+      session.connected = true; session.attempts = 0;
+      // Releasing delivery retries must not wait for an older contact sync.
+      void wakePendingSends(session).catch(() => console.error(JSON.stringify({ event: 'whatsapp_pending_sends_wake_failed' })));
       handle(() => saveContacts(session, []), true);
       handle(() => refreshGroups(session, socket), true);
       session.warming = warmRecipients(session, socket).catch(() => {});
     } else if (event.connection === 'close') {
+      clearTimeout(session.deadline);
       session.connected = false;
       const error = event.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const code = error?.output?.statusCode;
@@ -210,11 +247,16 @@ async function open(session: Session) {
         (!session.auth!.state.creds.registered && code === DisconnectReason.timedOut);
       if (terminal) {
         session.stopped = true; sessions.delete(session.id);
-        if (loggedOut) { await session.auth!.flush().catch(() => {}); await clearSocketAuth(session.id); }
-        await update(session.id, { status: loggedOut ? 'AUTH_REQUIRED' : 'DISCONNECTED', qrCode: null, lastError: 'WhatsApp disconnected. Connect again to resume sending.' });
+        const cleanup = (async () => {
+          if (loggedOut) { session.auth!.dispose(); await session.auth!.flush().catch(() => {}); await clearSocketAuth(session.id); }
+          await db.sender.updateMany({ where: { id: session.id, status: { not: 'DISCONNECTING' } }, data: { status: loggedOut ? 'AUTH_REQUIRED' : 'DISCONNECTED', qrCode: null, lastError: 'WhatsApp disconnected. Connect again to resume sending.' } });
+        })();
+        disconnecting.set(session.id, cleanup);
+        try { await cleanup; } finally { if (disconnecting.get(session.id) === cleanup) disconnecting.delete(session.id); }
         return;
       }
-      await update(session.id, { status: 'CONNECTING', qrCode: null, lastError: null });
+      await updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: null });
+      clearTimeout(session.retry);
       const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(1000 * 2 ** Math.min(session.attempts++, 5), 30000);
       session.retry = setTimeout(() => {
         if (!session.stopped) void open(session).catch(() => fail(session));
@@ -226,10 +268,10 @@ async function open(session: Session) {
 }
 
 async function stop(session: Session) {
-  session.stopped = true; session.connected = false; clearTimeout(session.retry);
-  await session.opening?.catch(() => {});
+  session.stopped = true; session.connected = false; clearTimeout(session.retry); clearTimeout(session.deadline);
   session.socket?.end(new Error('Worker stopped'));
-  await session.events; await Promise.all([session.background, session.warming]); await session.auth?.flush().catch(() => {});
+  await session.auth?.flush().catch(() => {});
+  session.auth?.dispose();
   if (sessions.get(session.id) === session) sessions.delete(session.id);
 }
 
@@ -239,13 +281,20 @@ export async function closeSocketWhatsApp() {
 
 export class SocketWhatsAppProvider implements WhatsAppProvider {
   constructor(private sender: Sender) {}
-  async connect() {
+  async connect({ interactive = true }: { interactive?: boolean } = {}) {
+    await disconnecting.get(this.sender.id);
     const existing = sessions.get(this.sender.id);
     if (existing && !existing.stopped) { await existing.opening; return; }
     const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, events: Promise.resolve(), background: Promise.resolve(), contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false };
     sessions.set(this.sender.id, session);
     session.opening = (async () => {
-      await update(session.id, { status: 'CONNECTING', qrCode: null, lastError: null });
+      // A worker may hold an old sender snapshot while logout completes. Apply
+      // the restore decision atomically against the current stored status.
+      const updated = await db.sender.updateMany({
+        where: { id: session.id, status: interactive ? { not: 'DISCONNECTING' } : { in: ['CONNECTED', 'CONNECTING', 'WAITING_QR', 'WAITING_LOGIN', 'ERROR'] } },
+        data: { status: 'CONNECTING', qrCode: null, lastError: null },
+      });
+      if (!updated.count || session.stopped) { await stop(session); return; }
       const cached = await db.setting.findUnique({ where: { key: `whatsapp-contacts:${session.id}` } });
       const value=cached?.value as {contacts?:WhatsAppContact[];pendingContacts?:Partial<Contact>[];nameSyncVersion?:number}|undefined;
       const contacts = value?.contacts || [];
@@ -256,15 +305,30 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     })();
     try { await session.opening; } catch (error) { await fail(session); throw error; }
   }
-  async disconnect() {
-    const session = sessions.get(this.sender.id);
-    if (session) {
-      session.stopped = true; clearTimeout(session.retry);
-      await session.opening?.catch(() => {});
-      await session.socket?.logout().catch(() => {}); await stop(session);
+  async disconnect(): Promise<void> {
+    const pending = disconnecting.get(this.sender.id);
+    if (pending) {
+      await pending.catch(() => {});
+      if (disconnecting.get(this.sender.id) === pending) disconnecting.delete(this.sender.id);
+      // Remote logout cleanup leaves a pending user logout marker untouched.
+      // Finish the explicit reset after that cleanup has released the identity.
+      return this.disconnect();
     }
-    await clearSocketAuth(this.sender.id);
-    await update(this.sender.id, { status: 'DISCONNECTED', qrCode: null, lastError: null });
+    const work = (async () => {
+      const session = sessions.get(this.sender.id);
+      if (session) {
+        session.stopped = true; session.connected = false; clearTimeout(session.retry); clearTimeout(session.deadline);
+        session.auth?.dispose();
+        // Sending the unlink request is best effort. Socket shutdown and clearing
+        // local auth must not wait for a stalled WhatsApp or contact sync request.
+        void session.socket?.logout().catch(() => {});
+        await stop(session);
+      }
+      await clearSocketAuth(this.sender.id);
+      await update(this.sender.id, { status: 'DISCONNECTED', qrCode: null, lastError: null });
+    })();
+    disconnecting.set(this.sender.id, work);
+    try { await work; } finally { if (disconnecting.get(this.sender.id) === work) disconnecting.delete(this.sender.id); }
   }
   async getConnectionStatus() { return sessions.get(this.sender.id)?.connected ? 'CONNECTED' : 'DISCONNECTED'; }
   async getQRCode() { return (await db.sender.findUniqueOrThrow({ where: { id: this.sender.id } })).qrCode; }

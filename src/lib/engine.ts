@@ -6,6 +6,7 @@ import { sheetProvider, sourceFingerprint, type SheetProvider, type SourceRow } 
 import { CLOSED, DEFAULT_TEMPLATE, phoneSchema, feedbackSchema, STATUSES, VARIABLES, MANAGED as MANAGED_FIELDS } from './validation';
 import { chooseRecipients } from './distribution';
 import { UncertainDelivery, whatsappProvider, type WhatsAppProvider } from './whatsapp';
+import { socketWhatsApp } from './whatsapp-mode';
 import { simpleLeadMessage } from './simple-shared';
 import { feedbackBaseURL } from './feedback-url';
 import { organizationSettingKey } from './organizations';
@@ -41,6 +42,24 @@ export async function transaction<T>(fn:(tx:Prisma.TransactionClient)=>Promise<T
     catch(error){const code=(error as {code?:string}).code;if(!['P2034','P1008','P2028'].includes(code||'')||attempt===4)throw error;await new Promise(r=>setTimeout(r,50*(attempt+1)));}
   }
   throw new Error('Transaction retry exhausted');
+}
+export async function assertWhatsAppLoginAvailable(tx:Prisma.TransactionClient,senderId:string){
+  if(await tx.job.findFirst({where:{entityId:senderId,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}}))
+    throw new AppError(409,'WhatsApp is logging out. Wait for logout to finish before linking again.','WHATSAPP_LOGOUT_PENDING');
+}
+export async function requestWhatsAppDisconnect(senderId:string){
+  return transaction(async tx=>{
+    // A retry queued before logout must never restore the account afterwards.
+    await tx.job.updateMany({where:{entityId:senderId,type:{in:['CONNECT','CONTACTS']},status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
+    const pending=await tx.job.findFirst({where:{entityId:senderId,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},orderBy:{createdAt:'asc'}});
+    if(pending){
+      if(pending.status==='PENDING')await tx.job.update({where:{id:pending.id},data:{runAt:new Date(0)}});
+      return pending;
+    }
+    await tx.sender.update({where:{id:senderId},data:{status:'DISCONNECTING',qrCode:null,lastError:null}});
+    const job=await enqueue(tx,'DISCONNECT',senderId,`disconnect:${senderId}:${opaqueToken()}`);
+    return tx.job.update({where:{id:job.id},data:{runAt:new Date(0)}});
+  });
 }
 const alreadySentReason='Lead already marked Sent or successfully submitted; repeat sending prevented.';
 async function cancelQueuedLeadMessages(tx:Prisma.TransactionClient,leadId:string,reason=alreadySentReason){
@@ -468,7 +487,11 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
     else if(job.type==='CONNECT'||job.type==='DISCONNECT'||job.type==='CONTACTS'){
       const sender=await db.sender.findUniqueOrThrow({where:{id:job.entityId}});
       const provider=whatsappProvider(sender);
-      if(job.type==='CONNECT')await provider.connect();else if(job.type==='CONTACTS'&&'refreshContacts' in provider)await (provider as import('./whatsapp').WebWhatsAppProvider).refreshContacts();else if(job.type==='DISCONNECT')await provider.disconnect();
+      if(job.type==='CONNECT'){
+        const logout=await db.job.findFirst({where:{entityId:sender.id,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}});
+        const reset=sender.status==='DISCONNECTED'?await db.job.findFirst({where:{entityId:sender.id,type:'DISCONNECT',status:'COMPLETED',createdAt:{gte:job.createdAt}},select:{id:true}}):null;
+        if(!logout&&!reset&&sender.status!=='DISCONNECTING')await provider.connect(sender.provider==='WEB'&&socketWhatsApp()?{interactive:false}:undefined);
+      }else if(job.type==='CONTACTS'&&sender.status==='CONNECTED'&&'refreshContacts' in provider)await (provider as import('./whatsapp').WebWhatsAppProvider).refreshContacts();else if(job.type==='DISCONNECT')await provider.disconnect();
     }
     await db.job.updateMany({where:ownership,data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
     if(job.type==='WRITEBACK')await purgeCompletedLead(job.entityId);

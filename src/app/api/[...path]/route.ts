@@ -7,7 +7,7 @@ import { db, databaseHealth, usingSQLite } from '@/lib/db';
 import { isDemo, appUrl } from '@/lib/config';
 import { AppError, audit, checkOrigin, encrypt, hash, loginSession, logoutSession, opaqueToken, passwordHash, rateLimit, requireUser, safeUser, verifyPassword, verifyTotp, shortFeedbackToken } from '@/lib/security';
 import { accessibleLead, accessibleSheet, employeeScope, leadScope, sheetScope } from '@/lib/permissions';
-import { allowedStatuses, assignLead, drainJobs, enqueue, getFeedbackAccess, retryMessage, saveFeedback, synchronizeSheet, transaction, updateLeadSheetNow } from '@/lib/engine';
+import { allowedStatuses, assertWhatsAppLoginAvailable, assignLead, drainJobs, enqueue, getFeedbackAccess, requestWhatsAppDisconnect, retryMessage, saveFeedback, synchronizeSheet, transaction, updateLeadSheetNow } from '@/lib/engine';
 import { DEFAULT_TEMPLATE, employeeSchema, feedbackSchema, loginSchema, ruleSchema, sheetSchema, STATUSES, validateTemplate } from '@/lib/validation';
 import { leadFilters, leadInclude, workspace } from '@/lib/analytics';
 import { inspectSpreadsheet } from '@/lib/google';
@@ -225,10 +225,10 @@ async function handler(request:Request,context:Context):Promise<Response> {
       const id=path[1]||p.get('id');if(!id)throw new AppError(400,'Select a sender account');const sender=await db.sender.findFirst({where:{id,organizationId:user.organizationId}});if(!sender)throw new AppError(404,'Sender not found');
       if(path[2]==='connect'&&method==='POST'){
         if(sender.provider!=='DEMO')await requireWhatsAppWorker();
-        await transaction(async tx=>{if(sender.status!=='CONNECTED')await tx.sender.update({where:{id},data:{status:'CONNECTING',lastError:null,qrCode:null}});await enqueue(tx,'CONNECT',id,`connect:${id}:${Math.floor(Date.now()/10000)}`);});
+        await transaction(async tx=>{await assertWhatsAppLoginAvailable(tx,id);const current=await tx.sender.findUniqueOrThrow({where:{id}});if(current.status!=='CONNECTED')await tx.sender.update({where:{id},data:{status:'CONNECTING',lastError:null,qrCode:null}});await enqueue(tx,'CONNECT',id,`connect:${id}:${opaqueToken()}`);});
         await demoDrain(user.organizationId);await audit(user.id,'CONNECT_SENDER','sender',id);return ok({connecting:true});
       }
-      if(path[2]==='disconnect'&&method==='POST'){await enqueue(db,'DISCONNECT',id,`disconnect:${id}:${opaqueToken()}`);await demoDrain(user.organizationId);await audit(user.id,'DISCONNECT_SENDER','sender',id);return ok({disconnected:true});}
+      if(path[2]==='disconnect'&&method==='POST'){await requestWhatsAppDisconnect(id);await demoDrain(user.organizationId);await audit(user.id,'DISCONNECT_SENDER','sender',id);return ok({disconnecting:true});}
       if(path[2]==='qr'||path[2]==='status')return ok({id:sender.id,status:sender.status,qrCode:sender.qrCode,phone:sender.phone,lastError:sender.lastError});
     }
     if(route==='notifications'&&method==='GET')return ok(await db.message.findMany({where:{lead:{AND:[leadScope(user),leadFilters(p)]},...(p.get('status')?{status:p.get('status')!}:{})},select:{id:true,leadId:true,lead:{select:{customerName:true,sheet:{select:{name:true}}}},recipient:true,sender:{select:{name:true,provider:true}},providerMessageId:true,status:true,uncertain:true,attemptCount:true,queuedAt:true,submittedAt:true,lastAttemptAt:true,failureReason:true},orderBy:{queuedAt:'desc'},take:250}));

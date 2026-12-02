@@ -32,4 +32,11 @@ describe('encrypted browserless WhatsApp authentication',()=>{
     await expect(socketAuthState('one')).rejects.toThrow('could not be decrypted');
     expect((await db.setting.findUniqueOrThrow({where:{key:'whatsapp-socket-auth:one:creds'}})).value).toEqual({encrypted:'corrupted'});
   });
+  it('ignores queued and late writes from a socket cancelled by logout',async()=>{
+    const auth=await socketAuthState('one');await auth.saveCreds();
+    const queued=auth.state.keys.set({session:{old:Buffer.from('old-session')}});
+    auth.dispose();await queued;await auth.flush();await clearSocketAuth('one');
+    await auth.saveCreds();await auth.state.keys.set({session:{late:Buffer.from('late-session')}});
+    expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:one:'}}})).toBe(0);
+  });
 });
