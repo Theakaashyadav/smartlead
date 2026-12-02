@@ -1,4 +1,4 @@
-import type { Contact, GroupMetadata, WASocket, WAMessage } from 'baileys';
+import type { Contact, GroupMetadata, WASocket, WAMessage, WAVersion } from 'baileys';
 import type { Sender } from '@/generated/mongo';
 import QRCode from 'qrcode';
 import pino from 'pino';
@@ -28,6 +28,9 @@ const disconnecting = new Map<string, Promise<void>>();
 // removed from sessions. Logout must also fence that retired socket's writes.
 const contactWrites = new Map<string, Set<Promise<unknown>>>();
 const CONNECTION_TIMEOUT_MS = 60000;
+const VERSION_CACHE_MS = 15 * 60000;
+let versionCache: { version: WAVersion; expiresAt: number } | undefined;
+let versionLookup: Promise<{ version: WAVersion; verified: boolean }> | undefined;
 const logger = pino({ level: 'silent' });
 const providerId = (senderId: string, id: string) => `socket:${senderId}:${id}`;
 const phoneFromJid = (jid?: string | null) => {
@@ -46,6 +49,25 @@ const updateSession = (session: Session, data: Record<string, unknown>) => {
   if (session.stopped || sessions.get(session.id) !== session) return Promise.resolve({ count: 0 });
   return db.sender.updateMany({ where: { id: session.id, status: { not: 'DISCONNECTING' } }, data });
 };
+
+async function currentWhatsAppVersion() {
+  if (versionCache && versionCache.expiresAt > Date.now()) return { version: versionCache.version, verified: true };
+  if (!versionLookup) versionLookup = (async () => {
+    const { fetchLatestWaWebVersion, DEFAULT_CONNECTION_CONFIG } = await import('baileys');
+    try {
+      const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(7000) });
+      if (result.isLatest && result.version.length === 3 && result.version.every(value => Number.isSafeInteger(value) && value > 0)) {
+        versionCache = { version: result.version, expiresAt: Date.now() + VERSION_CACHE_MS };
+        console.info(JSON.stringify({ event: 'whatsapp_web_version', source: 'LIVE', version: result.version }));
+        return { version: result.version, verified: true };
+      }
+    } catch { /* Use the last known version while the live endpoint recovers. */ }
+    console.error(JSON.stringify({ event: 'whatsapp_version_lookup_failed', reason: 'LIVE_VERSION_UNAVAILABLE' }));
+    return { version: versionCache?.version || DEFAULT_CONNECTION_CONFIG.version, verified: false };
+  })();
+  const lookup = versionLookup;
+  try { return await lookup; } finally { if (versionLookup === lookup) versionLookup = undefined; }
+}
 
 async function fail(session: Session) {
   session.stopped = true; session.connected = false; clearTimeout(session.retry); clearTimeout(session.deadline);
@@ -177,6 +199,11 @@ async function open(session: Session) {
   redactSessionLogs();
   const { default: makeWASocket, DisconnectReason } = await import('baileys');
   if (session.stopped) return;
+  // The release's bundled revision can be rejected with 405 before any QR.
+  // Ask WhatsApp for its live revision, sharing a bounded lookup across accounts.
+  const version = await currentWhatsAppVersion();
+  if (session.stopped) return;
+  if (!version.verified) await updateSession(session, { lastError: 'Could not check the current WhatsApp connection version. Trying the saved version; automatic retries remain active.' });
   if (!session.auth) {
     const auth = await socketAuthState(session.id);
     if (session.stopped) { auth.dispose(); return; }
@@ -193,7 +220,7 @@ async function open(session: Session) {
     });
   }
   const socket = makeWASocket({
-    auth: session.auth.state, logger, markOnlineOnConnect: false, syncFullHistory: false,
+    auth: session.auth.state, logger, version: version.version, markOnlineOnConnect: false, syncFullHistory: false,
     connectTimeoutMs: 20000, defaultQueryTimeoutMs: 25000, keepAliveIntervalMs: 15000,
     getMessage: async key => {
       if (session.stopped || !key.id) return;
@@ -278,6 +305,10 @@ async function open(session: Session) {
       session.connected = false;
       const error = event.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const code = error?.output?.statusCode;
+      if (code === 405) {
+        if (versionCache?.version.join('.') === version.version.join('.')) versionCache.expiresAt = 0;
+        console.error(JSON.stringify({ event: 'whatsapp_version_rejected', statusCode: 405 }));
+      }
       const loggedOut = code === DisconnectReason.loggedOut;
       const terminal = loggedOut || code === DisconnectReason.forbidden || code === DisconnectReason.connectionReplaced ||
         (!session.auth!.state.creds.registered && code === DisconnectReason.timedOut);
@@ -296,7 +327,7 @@ async function open(session: Session) {
         try { await cleanup; } finally { if (disconnecting.get(session.id) === cleanup) disconnecting.delete(session.id); }
         return;
       }
-      await updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: null });
+      await updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: code === 405 ? 'WhatsApp rejected an outdated connection version (405). Checking the current version and reconnecting automatically.' : null });
       clearTimeout(session.retry);
       const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(1000 * 2 ** Math.min(session.attempts++, 5), 30000);
       session.retry = setTimeout(() => {

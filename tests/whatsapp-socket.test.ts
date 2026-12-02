@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearTestModels } from './database-fixture';
-const mocks=vi.hoisted(()=>({make:vi.fn(),write:vi.fn(),instances:[] as any[]}));
-vi.mock('baileys',async importOriginal=>({...await importOriginal<typeof import('baileys')>(),default:mocks.make}));
+const mocks=vi.hoisted(()=>({make:vi.fn(),version:vi.fn(),write:vi.fn(),instances:[] as any[]}));
+vi.mock('baileys',async importOriginal=>({...await importOriginal<typeof import('baileys')>(),default:mocks.make,fetchLatestWaWebVersion:mocks.version}));
 vi.mock('@/lib/public-sheet-editor',()=>({writePublicSheet:mocks.write,closePublicSheetEditor:vi.fn()}));
 import { db } from '@/lib/db';
 import { SocketWhatsAppProvider, closeSocketWhatsApp } from '@/lib/whatsapp-socket';
@@ -19,6 +19,7 @@ beforeEach(async()=>{
   await clearTestModels(['FeedbackToken','Feedback','Followup','Message','Assignment','Lead','RuleRecipient','DistributionRule','SheetAccess','SyncLog','Sheet','Employee','Sender','Job','Setting']);
   await db.organization.upsert({where:{id:'legacy'},create:{id:'legacy',name:'Test organisation'},update:{}});
   mocks.instances.length=0;mocks.make.mockReset();mocks.write.mockReset().mockResolvedValue(undefined);
+  mocks.version.mockReset().mockResolvedValue({version:[2,3000,1056942037],isLatest:true});
   mocks.make.mockImplementation((options:any)=>{
     const socket={options,ev:new EventEmitter(),user:{id:'919876543210:1@s.whatsapp.net'},
       end:vi.fn(),logout:vi.fn().mockResolvedValue(undefined),
@@ -57,6 +58,30 @@ async function source(senderId:string,groupRecipients=false){
 }
 
 describe('WhatsApp QR login without Chromium',()=>{
+  it('uses the live WhatsApp revision instead of the rejected bundled revision',async()=>{
+    const f=await fixture();
+    expect(f.socket.options.version).toEqual([2,3000,1056942037]);
+  });
+  it('refreshes a rejected revision and restores the same identity after a 405 handshake',async()=>{
+    const f=await fixture();
+    mocks.version.mockResolvedValue({version:[2,3000,1056942038],isLatest:true});
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:405}}}});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTING',lastError:expect.stringContaining('(405)')}));
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2),{timeout:3000});
+    expect(mocks.version).toHaveBeenCalledOnce();
+    expect(mocks.instances[1].options.version).toEqual([2,3000,1056942038]);
+    expect(mocks.instances[1].options.auth.creds.noiseKey).toEqual(f.socket.options.auth.creds.noiseKey);
+    mocks.instances[1].ev.emit('connection.update',{qr:'fresh-qr-with-current-version'});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'WAITING_QR',lastError:null}));
+  });
+  it('keeps a visible diagnostic and last known revision when live version lookup fails',async()=>{
+    const f=await fixture(),previous=f.socket.options.version;
+    mocks.version.mockResolvedValue({version:[2,3000,1043857760],isLatest:false,error:new Error('Lookup unavailable')});
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:405}}}});
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2),{timeout:3000});
+    expect(mocks.instances[1].options.version).toEqual(previous);
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTING',lastError:expect.stringContaining('Could not check the current WhatsApp connection version')});
+  });
   it('serves short protocol retries from bounded memory after the processing record is gone',async()=>{
     const f=await linked();const result=await f.provider.sendMessage({to:'+919876543211',body:'Temporary lead body',parameters:[]});
     const id=result.id.slice(`socket:${f.sender.id}:`.length);

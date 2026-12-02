@@ -1,20 +1,23 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import { api } from './ui';
 
 export type WhatsAppAccount={id:string;phone:string|null;status:string;qrCode:string|null;lastError:string|null};
 export type WhatsAppConnection={account:WhatsAppAccount|null;workerRunning:boolean;workerMessage?:string|null;whatsappLoginMode?:'background'|'browser'|'qr'};
 const transitional=new Set(['CONNECTING','WAITING_QR','WAITING_LOGIN','DISCONNECTING']);
+const STATUS_TIMEOUT_MS=10000;const COMMAND_TIMEOUT_MS=15000;
 const errorMessage=(error:unknown)=>error instanceof Error?error.message:'Please try again.';
 
-export function useWhatsAppConnection(initial:WhatsAppConnection|null,onError:(message:string)=>void){
+export function useWhatsAppConnection(initial:WhatsAppConnection|null,onError:Dispatch<SetStateAction<string>>){
   const [connection,setConnection]=useState<WhatsAppConnection|null>(null);
   const [busy,setBusy]=useState(false);const [disconnecting,setDisconnecting]=useState(false);
   const latest=useRef(initial);latest.current=connection||initial;
   const mounted=useRef(true);const generation=useRef(0);
   const pending=useRef<'connect'|'disconnect'|null>(null);
   const actionRequest=useRef<AbortController|null>(null);
+  const statusError=useRef<string|null>(null);
   const statusRequest=useRef<{controller:AbortController;generation:number;done:Promise<void>}|null>(null);
   const wake=useRef(()=>{});const reschedule=useRef(()=>{});const reportError=useRef(onError);reportError.current=onError;
   const applyConnection=useCallback((result:WhatsAppConnection)=>{
@@ -31,11 +34,25 @@ export function useWhatsAppConnection(initial:WhatsAppConnection|null,onError:(m
     if(statusRequest.current?.generation===version)return statusRequest.current.done;
     const request={controller:new AbortController(),generation:version,done:Promise.resolve()};
     statusRequest.current=request;
+    let timedOut=false;
+    const timeout=setTimeout(()=>{timedOut=true;request.controller.abort();},STATUS_TIMEOUT_MS);
     request.done=api<WhatsAppConnection>('simple/whatsapp/status','GET',undefined,request.controller.signal).then(result=>{
-      if(mounted.current&&!request.controller.signal.aborted&&generation.current===version&&!pending.current)applyConnection(result);
+      if(!mounted.current||request.controller.signal.aborted||generation.current!==version)return;
+      if(statusError.current){const previous=statusError.current;statusError.current=null;reportError.current(current=>current===previous?'':current);}
+      // A queued connection can finish before its POST response arrives. Its
+      // independent status response must still show the QR or linked account.
+      if(pending.current!=='disconnect'){
+        if(pending.current!=='connect'||result.account&&['CONNECTING','WAITING_QR','WAITING_LOGIN','CONNECTED','ERROR','AUTH_REQUIRED'].includes(result.account.status))applyConnection(result);
+        if(pending.current==='connect'&&result.workerRunning&&(result.account?.status==='WAITING_QR'&&result.account.qrCode||result.account?.status==='CONNECTED')){
+          pending.current=null;setBusy(false);actionRequest.current?.abort();
+        }
+      }
     }).catch(error=>{
-      if(mounted.current&&!request.controller.signal.aborted&&generation.current===version)reportError.current(errorMessage(error));
-    }).finally(()=>{if(statusRequest.current===request)statusRequest.current=null;});
+      if(mounted.current&&generation.current===version&&(timedOut||!request.controller.signal.aborted)){
+        const text=timedOut?'WhatsApp status took too long to respond. Checking again automatically.':errorMessage(error);
+        statusError.current=text;reportError.current(text);
+      }
+    }).finally(()=>{clearTimeout(timeout);if(statusRequest.current===request)statusRequest.current=null;});
     return request.done;
   },[applyConnection]);
 
@@ -64,10 +81,12 @@ export function useWhatsAppConnection(initial:WhatsAppConnection|null,onError:(m
 
   const run=useCallback(async(kind:'connect'|'disconnect')=>{
     const request=new AbortController();actionRequest.current?.abort();actionRequest.current=request;
-    pending.current=kind;invalidateStatus();setBusy(kind==='connect');setDisconnecting(kind==='disconnect');reportError.current('');
+    pending.current=kind;invalidateStatus();setBusy(kind==='connect');setDisconnecting(kind==='disconnect');statusError.current=null;reportError.current('');
     const current=latest.current;
     if(current)applyConnection({...current,account:current.account?{...current.account,status:kind==='connect'?'CONNECTING':'DISCONNECTING',phone:null,qrCode:null,lastError:null}:null});
     wake.current();
+    let timedOut=false;
+    const timeout=setTimeout(()=>{timedOut=true;request.abort();},COMMAND_TIMEOUT_MS);
     try{
       const result=await api<Partial<WhatsAppConnection>>(`simple/whatsapp/${kind}`,'POST',undefined,request.signal);
       if(request.signal.aborted||!mounted.current)return;
@@ -75,8 +94,9 @@ export function useWhatsAppConnection(initial:WhatsAppConnection|null,onError:(m
       if('account' in result&&typeof result.workerRunning==='boolean')applyConnection(result as WhatsAppConnection);
       await refresh();
     }catch(error){
-      if(!request.signal.aborted&&mounted.current){pending.current=null;invalidateStatus();reportError.current(errorMessage(error));await refresh();}
+      if((timedOut||!request.signal.aborted)&&mounted.current){pending.current=null;invalidateStatus();setBusy(false);setDisconnecting(false);reportError.current(timedOut?'WhatsApp did not confirm the request in time. Checking the current connection; you can still log out and try again.':errorMessage(error));await refresh();}
     }finally{
+      clearTimeout(timeout);
       if(actionRequest.current===request){actionRequest.current=null;pending.current=null;if(mounted.current){setBusy(false);setDisconnecting(false);reschedule.current();}}
     }
   },[applyConnection,invalidateStatus,refresh]);

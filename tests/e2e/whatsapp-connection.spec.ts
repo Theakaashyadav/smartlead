@@ -146,3 +146,65 @@ test('focused status polls do not overlap and a retired response cannot restore 
     expect(statusReads-readsAfterReset).toBeLessThanOrEqual(4);
   }finally{releaseStatus();}
 });
+
+for(const readyStatus of ['WAITING_QR','CONNECTED'] as const){
+  test(`authoritative ${readyStatus} is shown while the connect response is stalled and logout stays usable`,async({page})=>{
+    const state=workspace('qr');let connections=0;let releaseConnect!:()=>void;
+    const stalledConnect=new Promise<void>(resolve=>{releaseConnect=resolve;});
+    await page.route('**/api/simple/whatsapp/connect',async route=>{
+      connections++;state.account.status='CONNECTING';
+      if(connections===1){await stalledConnect;await route.fulfill({json:{data:{connecting:true}}}).catch(()=>{});return;}
+      state.account.status='CONNECTED';state.account.phone='+919876543210';await route.fulfill({json:{data:{...state,connecting:true}}});
+    });
+    await page.route('**/api/simple/whatsapp/disconnect',route=>{
+      state.account={...state.account,status:'DISCONNECTED',phone:null,qrCode:null};return route.fulfill({json:{data:{...state,disconnecting:true}}});
+    });
+    try{
+      await openWhatsApp(page,state);await page.getByRole('button',{name:'Connect WhatsApp',exact:true}).click();
+      await expect.poll(()=>connections).toBe(1);
+      state.account={...state.account,status:readyStatus,qrCode:readyStatus==='WAITING_QR'?qrCode:null,phone:readyStatus==='CONNECTED'?'+919876543210':null};
+      if(readyStatus==='WAITING_QR')await expect(page.getByRole('img',{name:/Scan this QR code/})).toHaveAttribute('src',qrCode,{timeout:2500});
+      else await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toBeVisible({timeout:2500});
+      await expect(page.locator('.simple-main').getByRole('alert')).toHaveCount(0);
+      await page.getByRole('button',{name:'Log out of WhatsApp',exact:true}).click();
+      const connect=page.getByRole('button',{name:'Connect WhatsApp',exact:true});await expect(connect).toBeEnabled({timeout:2500});await connect.click();
+      await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toBeVisible();expect(connections).toBe(2);
+    }finally{releaseConnect();}
+  });
+}
+
+test('a stalled status request times out visibly and focused polling recovers',async({page})=>{
+  await page.clock.install();const state=workspace('qr');state.account.status='CONNECTING';let reads=0;let releaseStatus!:()=>void;
+  const blocked=new Promise<void>(resolve=>{releaseStatus=resolve;});
+  try{
+    await openWhatsApp(page,state,async route=>{
+      reads++;
+      if(reads===1){await blocked;await route.fulfill({json:{data:state}}).catch(()=>{});return;}
+      await route.fulfill({json:{data:state}});
+    });
+    await expect.poll(()=>reads).toBe(1);await page.clock.runFor(10001);
+    await expect(page.locator('.simple-main').getByRole('alert')).toContainText('WhatsApp status took too long to respond. Checking again automatically.');
+    state.account.status='WAITING_QR';state.account.qrCode=qrCode;
+    await page.clock.runFor(750);await expect.poll(()=>reads).toBeGreaterThan(1);
+    await expect(page.getByRole('img',{name:/Scan this QR code/})).toHaveAttribute('src',qrCode);
+    await expect(page.locator('.simple-main').getByRole('alert')).toHaveCount(0);
+  }finally{releaseStatus();}
+});
+
+test('an unanswered connect command times out without sending another command and can be logged out',async({page})=>{
+  await page.clock.install();const state=workspace('qr');let connections=0;let releaseConnect!:()=>void;
+  const blocked=new Promise<void>(resolve=>{releaseConnect=resolve;});
+  await page.route('**/api/simple/whatsapp/connect',async route=>{
+    connections++;state.account.status='CONNECTING';await blocked;await route.fulfill({json:{data:{...state,connecting:true}}}).catch(()=>{});
+  });
+  await page.route('**/api/simple/whatsapp/disconnect',route=>{
+    state.account.status='DISCONNECTED';return route.fulfill({json:{data:{...state,disconnecting:true}}});
+  });
+  try{
+    await openWhatsApp(page,state);await page.getByRole('button',{name:'Connect WhatsApp',exact:true}).click();
+    await expect.poll(()=>connections).toBe(1);await page.clock.runFor(15001);
+    await expect(page.locator('.simple-main').getByRole('alert')).toContainText('WhatsApp did not confirm the request in time.');
+    expect(connections).toBe(1);const logout=page.getByRole('button',{name:'Log out of WhatsApp',exact:true});await expect(logout).toBeEnabled();await logout.click();
+    await expect(page.getByRole('button',{name:'Connect WhatsApp',exact:true})).toBeEnabled();
+  }finally{releaseConnect();}
+});
