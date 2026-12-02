@@ -29,7 +29,7 @@ export function whatsappLoginPaths(senderId:string){
 export async function clearWhatsAppLoginData(senderId:string){
   const paths=whatsappLoginPaths(senderId);
   await flushSocketAuthWrites(senderId);
-  await db.setting.deleteMany({where:{OR:[{key:{startsWith:`whatsapp-socket-auth:${senderId}:`}},{key:`whatsapp-contacts:${senderId}`}]}});
+  await db.setting.deleteMany({where:{OR:[{key:{startsWith:`whatsapp-socket-auth:${senderId}:`}},{key:`whatsapp-contacts:${senderId}`},{key:`whatsapp-contacts-control:${senderId}`}]}});
   await new EncryptedAuthStore().delete({session:`RemoteAuth-${senderId}`});
   // Every absolute target was verified to be strictly within its configured
   // storage directory before any recursive removal is attempted.

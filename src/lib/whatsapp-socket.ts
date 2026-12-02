@@ -22,6 +22,8 @@ type Session = {
   contacts: Map<string, WhatsAppContact>; recipients: Map<string, { jid: string; expiresAt: number }>;
   recentMessages: Map<string,{body:string;expiresAt:number}>;
   pendingContacts: Map<string, Partial<Contact>>; contactMappings: Map<string,string>; namesHydrated: boolean; refreshingContacts?: Promise<void>;
+  missingContactKeys: Set<string>; requestedContactKeys: Map<string,number>; contactSyncBlocked: boolean;
+  contactSyncError: string | null; contactSyncStatus: 'READY' | 'SYNCING' | 'WAITING_PHONE' | 'ERROR';
 };
 const sessions = new Map<string, Session>();
 const disconnecting = new Map<string, Promise<void>>();
@@ -30,6 +32,8 @@ const disconnecting = new Map<string, Promise<void>>();
 const contactWrites = new Map<string, Set<Promise<unknown>>>();
 const CONNECTION_TIMEOUT_MS = 60000;
 const VERSION_CACHE_MS = 15 * 60000;
+const CONTACT_COLLECTION = 'critical_unblock_low';
+const CONTACT_KEY_RETRY_MS = 24 * 60 * 60000;
 let versionCache: { version: WAVersion; expiresAt: number } | undefined;
 let versionLookup: Promise<{ version: WAVersion; verified: boolean }> | undefined;
 const hasLinkedIdentity = (session: Session) => !!(session.auth?.state.creds.me?.id || session.auth?.state.creds.registered);
@@ -99,7 +103,7 @@ async function saveContacts(session: Session, contacts: Partial<Contact>[]) {
     session.contacts.set(phone,mergeWhatsAppContact(previous,phone,contact.name,contact.notify||contact.verifiedName));
   }
   const key = `whatsapp-contacts:${session.id}`;
-  const value = { contacts: [...session.contacts.values()].sort((a, b) => a.name.localeCompare(b.name)), pendingContacts:[...session.pendingContacts.values()],nameSyncVersion:session.namesHydrated?2:1,updatedAt: new Date().toISOString(), error: null };
+  const value = { contacts: [...session.contacts.values()].sort((a, b) => a.name.localeCompare(b.name)), pendingContacts:[...session.pendingContacts.values()],nameSyncVersion:session.namesHydrated?3:1,updatedAt: new Date().toISOString(), error: session.contactSyncError, syncStatus: session.contactSyncStatus };
   if (session.stopped) return;
   const write = Promise.resolve(db.setting.upsert({ where: { key }, create: { key, value }, update: { value } }));
   const pending = contactWrites.get(session.id) || new Set<Promise<unknown>>();
@@ -130,15 +134,79 @@ async function saveGroups(session: Session, groups: Partial<GroupMetadata>[], re
 async function hydrateContacts(session: Session) {
   const cached = await db.setting.findUnique({ where: { key: `whatsapp-contacts:${session.id}` } });
   if (session.stopped) return;
-  const value = cached?.value as { contacts?: WhatsAppContact[]; pendingContacts?: Partial<Contact>[]; nameSyncVersion?: number } | undefined;
+  const value = cached?.value as { contacts?: WhatsAppContact[]; pendingContacts?: Partial<Contact>[]; nameSyncVersion?: number; error?: string | null } | undefined;
   for (const contact of value?.contacts || []) session.contacts.set(contact.phone, contact);
   for (const contact of value?.pendingContacts || []) if (contact.id) session.pendingContacts.set(contact.id, contact);
-  session.namesHydrated = value?.nameSyncVersion === 2;
+  // Older caches marked a replay complete even when the SDK had no sync key.
+  session.namesHydrated = value?.nameSyncVersion === 3;
+  session.contactSyncError = value?.error || null;
 }
 
 function clearSessionMemory(session: Session) {
   session.contacts.clear(); session.recipients.clear(); session.recentMessages.clear();
   session.pendingContacts.clear(); session.contactMappings.clear(); session.namesHydrated = false;
+  session.missingContactKeys.clear(); session.requestedContactKeys.clear();
+}
+
+async function requestMissingContactKeys(session: Session, socket: WASocket) {
+  const now = Date.now();
+  const ids = [...session.missingContactKeys].filter(id => !session.requestedContactKeys.has(id) || now - session.requestedContactKeys.get(id)! >= CONTACT_KEY_RETRY_MS).slice(0, 128);
+  const keyIds = ids.flatMap(id => {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(id) || id.length > 128) return [];
+    const keyId = Buffer.from(id, 'base64');
+    return keyId.length && keyId.toString('base64').replace(/=+$/, '') === id.replace(/=+$/, '') ? [{ keyId }] : [];
+  });
+  const own = normalizedUser(socket.user?.id || session.auth?.state.creds.me?.id);
+  if (!keyIds.length || !own || session.stopped || !session.connected || session.socket !== socket) return;
+  const { proto } = await import('baileys');
+  if (session.stopped || !session.connected || session.socket !== socket) return;
+  // Match Baileys' own-peer protocol envelope. This requests keys from the
+  // linked phone; it never creates a user-facing message or a new login.
+  await socket.relayMessage(own, { protocolMessage: {
+    type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+    appStateSyncKeyRequest: { keyIds },
+  } }, { additionalAttributes: { category: 'peer', push_priority: 'high_force' }, additionalNodes: [{ tag: 'meta', attrs: { appdata: 'default' } }] });
+  for (const id of ids) session.requestedContactKeys.set(id, now);
+  while (session.requestedContactKeys.size > 256) session.requestedContactKeys.delete(session.requestedContactKeys.keys().next().value!);
+  console.info(JSON.stringify({ event: 'whatsapp_contact_keys_requested', count: keyIds.length }));
+}
+
+async function refreshContactDirectory(session: Session, socket: WASocket) {
+  if (!session.refreshingContacts) session.refreshingContacts = (async () => {
+    await session.background;
+    if (session.stopped || !session.connected || session.socket !== socket) throw new AppError(409, 'WhatsApp is reconnecting; refresh contacts again.', 'DISCONNECTED');
+    session.contactSyncStatus = 'SYNCING'; session.contactSyncError = null; session.contactSyncBlocked = false;
+    try {
+      // Replay only address-book state, preserving login, chat history and groups.
+      if (!session.namesHydrated) await socket.authState.keys.set({ 'app-state-sync-version': { [CONTACT_COLLECTION]: null } });
+      await socket.resyncAppState([CONTACT_COLLECTION], false);
+      await session.background;
+      if (session.stopped || !session.connected || session.socket !== socket) throw new AppError(409, 'WhatsApp is reconnecting; refresh contacts again.', 'DISCONNECTED');
+      const versions = await socket.authState.keys.get('app-state-sync-version', [CONTACT_COLLECTION]);
+      const version = versions[CONTACT_COLLECTION]?.version;
+      const complete = typeof version === 'number' && version > 0 && !session.contactSyncBlocked;
+      if (!complete) {
+        session.namesHydrated = false; session.contactSyncStatus = 'WAITING_PHONE';
+        session.contactSyncError = 'WhatsApp has not finished sharing its saved contacts. Open WhatsApp on your phone and keep it online, then refresh. Existing contacts and groups remain available.';
+        try { await requestMissingContactKeys(session, socket); }
+        catch {
+          session.contactSyncError = 'WhatsApp could not request its saved contacts from your phone. Open WhatsApp on your phone and refresh again; existing contacts and groups remain available.';
+          console.error(JSON.stringify({ event: 'whatsapp_contact_key_request_failed' }));
+        }
+      } else { session.namesHydrated = true; session.contactSyncStatus = 'READY'; }
+      await saveContacts(session, []);
+      await refreshGroups(session, socket);
+      if (!complete) throw new AppError(409, session.contactSyncError!, 'CONTACTS_SYNC_PENDING');
+    } catch (error) {
+      if (session.stopped || session.socket !== socket) throw error;
+      if (!(error instanceof AppError && error.code === 'CONTACTS_SYNC_PENDING')) {
+        session.contactSyncStatus = 'ERROR'; session.contactSyncError = 'Could not refresh WhatsApp contacts. Existing contacts and groups remain available; refresh again shortly.';
+        await saveContacts(session, []).catch(() => {});
+      }
+      throw error;
+    }
+  })().finally(() => { session.refreshingContacts = undefined; });
+  return session.refreshingContacts;
 }
 
 async function refreshGroups(session: Session, socket: WASocket) {
@@ -217,6 +285,7 @@ async function open(session: Session) {
   // only fixed lifecycle messages; never forward its objects or error text.
   const logger = pino({ level: 'debug', hooks: { logMethod(args) {
     const message = typeof args[0] === 'string' ? args[0] : args[1];
+    if (!session.stopped && (!socket || session.socket === socket) && typeof message === 'string' && typeof args[0] === 'object' && args[0] !== null && 'name' in args[0] && args[0].name === CONTACT_COLLECTION && (message.includes('blocked on missing key') || message.includes('giving up'))) session.contactSyncBlocked = true;
     const names: Record<string, string> = {
       'connected to WA': 'TRANSPORT_OPEN',
       'not logged in, attempting registration...': 'REQUESTING_QR',
@@ -246,6 +315,15 @@ async function open(session: Session) {
     const auth = await socketAuthState(session.id);
     if (session.stopped) { auth.dispose(); return; }
     session.auth = auth;
+    const readKeys = auth.state.keys.get;
+    auth.state.keys.get = async (type, ids) => {
+      const values = await readKeys(type, ids);
+      if (!session.stopped && type === 'app-state-sync-key') for (const id of ids) {
+        if (values[id]) session.missingContactKeys.delete(id); else session.missingContactKeys.add(id);
+        while (session.missingContactKeys.size > 256) session.missingContactKeys.delete(session.missingContactKeys.values().next().value!);
+      }
+      return values;
+    };
   }
   phase('SAVING_AUTH');
   await session.auth.saveCreds();
@@ -309,6 +387,13 @@ async function open(session: Session) {
     // reapplying an old partial update after slow storage can rewind key IDs.
     Object.assign(session.auth!.state.creds, creds);
     handle(() => session.auth!.saveCreds());
+    if (creds.myAppStateKeyId && session.connected && !session.namesHydrated) {
+      // A key response may arrive before the current failed replay unwinds.
+      // Retry afterwards, outside the contact event lane to avoid self-waiting.
+      void Promise.resolve(session.refreshingContacts).catch(() => {}).then(() => {
+        if (!session.stopped && session.connected && session.socket === socket) return refreshContactDirectory(session, socket);
+      }).catch(() => {});
+    }
   });
   socket.ev.on('contacts.upsert', contacts => handle(() => saveContacts(session, contacts), true));
   socket.ev.on('contacts.update', contacts => handle(() => saveContacts(session, contacts), true));
@@ -324,6 +409,7 @@ async function open(session: Session) {
   }, true));
   socket.ev.on('lid-mapping.update', mapping => handle(async()=>{session.contactMappings.set(mapping.lid,mapping.pn);await saveContacts(session,[]);},true));
   socket.ev.on('messaging-history.set', event => handle(async () => {
+    for (const mapping of event.lidPnMappings || []) if (mapping.lid.endsWith('@lid') && phoneFromJid(mapping.pn)) session.contactMappings.set(mapping.lid, mapping.pn);
     await saveContacts(session, event.contacts); await reconcile(session, event.messages);
   }, true));
   socket.ev.on('messages.upsert', event => handle(() => reconcile(session, event.messages), true));
@@ -358,6 +444,7 @@ async function open(session: Session) {
       void wakePendingSends(session).catch(() => console.error(JSON.stringify({ event: 'whatsapp_pending_sends_wake_failed' })));
       handle(() => saveContacts(session, []), true);
       handle(() => refreshGroups(session, socket), true);
+      void refreshContactDirectory(session, socket).catch(() => {});
       session.warming = warmRecipients(session, socket).catch(() => {});
     } else if (event.connection === 'close') {
       clearTimeout(session.deadline);
@@ -419,7 +506,7 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     await disconnecting.get(this.sender.id);
     const existing = sessions.get(this.sender.id);
     if (existing && !existing.stopped) { await existing.opening; return; }
-    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, pairing: false, phase: 'STARTING', events: Promise.resolve(), background: Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false };
+    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, pairing: false, phase: 'STARTING', events: Promise.resolve(), background: Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false, missingContactKeys: new Set(), requestedContactKeys: new Map(), contactSyncBlocked: false, contactSyncError: null, contactSyncStatus: 'SYNCING' };
     sessions.set(this.sender.id, session);
     session.opening = (async () => {
       // A worker may hold an old sender snapshot while logout completes. Apply
@@ -464,22 +551,11 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
   async refreshContacts() {
     const session = sessions.get(this.sender.id);
     if (!session?.connected) throw new AppError(409, 'WhatsApp is disconnected', 'DISCONNECTED');
+    await refreshContactDirectory(session, session.socket!);
+    // A caller may have joined an automatic replay just as newer contact/LID
+    // events arrived. Include those already-queued events in its result too.
     await session.background;
-    if (!session.connected) throw new AppError(409, 'WhatsApp is reconnecting; leads remain queued.', 'DISCONNECTED');
-    if(!session.refreshingContacts){
-      const socket=session.socket!;
-      session.refreshingContacts=(async()=>{
-        // Rebuild only the local contact replication cursor once to recover saved
-        // phone names missed by older versions. This never edits phone contacts.
-        if(!session.namesHydrated)await socket.authState.keys.set({'app-state-sync-version':{'critical_unblock_low':null}});
-        await socket.resyncAppState(['critical_unblock_low'],false);
-        await session.background;
-        if(!session.connected||session.socket!==socket)throw new AppError(409,'WhatsApp is reconnecting; refresh contacts again.','DISCONNECTED');
-        session.namesHydrated=true;await saveContacts(session,[]);
-        await refreshGroups(session,socket);
-      })().finally(()=>{session.refreshingContacts=undefined;});
-    }
-    await session.refreshingContacts;
+    if (session.stopped || !session.connected) throw new AppError(409, 'WhatsApp is reconnecting; refresh contacts again.', 'DISCONNECTED');
     return [...session.contacts.values()];
   }
   async sendMessage(input: SendInput) {

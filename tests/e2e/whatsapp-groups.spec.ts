@@ -5,6 +5,8 @@ const contacts=[
   {name:'Executive Team',phone:'919876543210-1456789012@g.us',kind:'group'},
   {name:'Owner Updates',phone:'120363009876543210@g.us',kind:'group'},
   {name:'Aman Office',phone:'+919876543211'},
+  {name:'Zoya Executive',phone:'+919876543212',kind:'contact'},
+  {name:'Rohit Owner',phone:'+919876543213'},
 ];
 
 async function workspace(page:Page){
@@ -63,4 +65,53 @@ test('test lead flow uses a group for the lead and contact or group notification
   await expect(page.getByText('Test completed. The sample lead and both notifications were accepted by WhatsApp.',{exact:true})).toBeVisible();
   expect(saved).toMatchObject({recipients:[{name:'Sales Team',phone:contacts[0].phone}],executiveNotificationPhone:contacts[1].phone,notificationPhone:contacts[3].phone});
   await expect(page.getByRole('region',{name:'Test result for Sales Team'})).toContainText('Executive Team');
+});
+
+test('individual contacts and groups are visible and both sent notifications can use contacts',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const sheet=await workspace(page);let saved:any;
+  await page.route('**/api/simple/sheets/group-sheet/recipients',route=>{
+    saved=route.request().postDataJSON();Object.assign(sheet,saved);return route.fulfill({json:{data:{started:true}}});
+  });
+  await page.goto('/sheets');await page.getByRole('button',{name:'Choose recipients',exact:true}).click();
+  await expect(page.getByRole('checkbox').first()).toHaveAccessibleName(/Aman Office/);
+  await expect(page.getByRole('button',{name:'All (6)',exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('checkbox',{name:/Sales Team/})).toBeVisible();
+  await page.getByRole('button',{name:'Contacts (3)',exact:true}).click();await expect(page.getByRole('checkbox')).toHaveCount(3);
+  await expect(page.getByRole('checkbox',{name:/Sales Team/})).toHaveCount(0);await page.getByRole('checkbox',{name:/Aman Office/}).check();
+  await page.getByRole('button',{name:'Groups (3)',exact:true}).click();await expect(page.getByRole('checkbox')).toHaveCount(3);
+  await page.getByRole('button',{name:'All (6)',exact:true}).click();await expect(page.getByRole('checkbox',{name:/Aman Office/})).toBeChecked();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await page.getByRole('button',{name:'Next: executive notifications',exact:true}).click();
+  await expect(page.getByText('Lead recipients are excluded from notification choices.',{exact:true})).toBeVisible();
+  await expect(page.getByRole('radio',{name:/Executive Team/})).toBeVisible();
+  await page.getByRole('button',{name:'Contacts (2)',exact:true}).click();await page.getByRole('radio',{name:/Zoya Executive/}).check();
+  await expect(page.getByLabel('Executive notification WhatsApp number',{exact:true})).toHaveValue(contacts[4].phone);
+  await page.getByRole('button',{name:'Next: your notifications',exact:true}).click();
+  await expect(page.getByRole('button',{name:'All (5)',exact:true})).toHaveAttribute('aria-pressed','true');
+  await page.getByRole('button',{name:'Contacts (2)',exact:true}).click();await page.getByRole('radio',{name:/Rohit Owner/}).check();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await page.getByRole('button',{name:'Save & start sending',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(saved).toMatchObject({recipients:[{name:'Aman Office',phone:contacts[3].phone,leadCount:1}],executiveNotificationPhone:contacts[4].phone,notificationPhone:contacts[5].phone});
+  await page.getByRole('button',{name:'Edit recipients',exact:true}).click();await page.getByRole('button',{name:'Next: executive notifications',exact:true}).click();
+  await expect(page.getByRole('radio',{name:/Zoya Executive/})).toBeChecked();await page.getByRole('button',{name:'Next: your notifications',exact:true}).click();
+  await expect(page.getByRole('radio',{name:/Rohit Owner/})).toBeChecked();
+});
+
+test('refresh adds individual contacts to a group-only list without losing selected groups',async({page})=>{
+  await workspace(page);let available=contacts.filter(contact=>contact.kind==='group');let refreshes=0;let includeContacts=false;
+  await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts:available}}}));
+  await page.route('**/api/simple/contacts/refresh',route=>{
+    refreshes++;if(includeContacts)available=contacts;return route.fulfill({json:{data:{refreshing:true}}});
+  });
+  await page.goto('/sheets');await page.getByRole('button',{name:'Choose recipients',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Contacts (0)',exact:true})).toBeVisible();await expect.poll(()=>refreshes).toBeGreaterThan(0);
+  await page.getByRole('checkbox',{name:/Sales Team/}).check();await page.getByRole('button',{name:'Contacts (0)',exact:true}).click();
+  await expect(page.getByText('No contacts found. Refresh or add a phone number below.',{exact:true})).toBeVisible();
+  includeContacts=true;await page.getByRole('button',{name:'Refresh contacts and groups',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Contacts (3)',exact:true})).toBeVisible({timeout:2500});await expect(page.getByRole('checkbox',{name:/Aman Office/})).toBeVisible();
+  await page.getByRole('button',{name:'All (6)',exact:true}).click();await expect(page.getByRole('checkbox',{name:/Sales Team/})).toBeChecked();
+  await page.getByRole('button',{name:'Next: executive notifications',exact:true}).click();await page.getByRole('button',{name:'Contacts (3)',exact:true}).click();
+  await expect(page.getByRole('radio',{name:/Zoya Executive/})).toBeVisible();await page.getByRole('radio',{name:/Zoya Executive/}).check();
+  await page.getByRole('button',{name:'Next: your notifications',exact:true}).click();await page.getByRole('button',{name:'Contacts (3)',exact:true}).click();
+  await expect(page.getByRole('radio',{name:/Rohit Owner/})).toBeVisible();
 });

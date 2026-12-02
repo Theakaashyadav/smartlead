@@ -24,7 +24,7 @@ afterAll(()=>db.$disconnect());
 
 async function savedLogin(id:string,organizationId:string){
   await db.sender.create({data:{id,organizationId,name:'Saved WhatsApp',provider:'WEB',status:'CONNECTED',phone:'+919876543210',qrCode:'old-qr',lastError:'old-error',lastConnectedAt:new Date(),encryptedCredentials:'old-web-secret'}});
-  for(const key of [`whatsapp-socket-auth:${id}:creds`,`whatsapp-socket-auth:${id}:session:key`,`whatsapp-contacts:${id}`])await db.setting.create({data:{key,value:{private:'saved-login'}}});
+  for(const key of [`whatsapp-socket-auth:${id}:creds`,`whatsapp-socket-auth:${id}:session:key`,`whatsapp-contacts:${id}`,`whatsapp-contacts-control:${id}`])await db.setting.create({data:{key,value:{private:'saved-login'}}});
   const paths=whatsappLoginPaths(id);
   for(const [kind,target] of Object.entries(paths)){
     if(['nativeProfile','remoteProfile','remoteTemporary'].includes(kind)){await mkdir(target,{recursive:true});await writeFile(path.join(target,'private-login'),'saved-login');}
@@ -46,6 +46,8 @@ describe('explicit WhatsApp login data removal',()=>{
     for(const [kind,target] of Object.entries(other))expect(await readFile(['nativeProfile','remoteProfile','remoteTemporary'].includes(kind)?path.join(target,'private-login'):target,'utf8')).toBe('saved-login');
     expect(await db.setting.count({where:{OR:[{key:{startsWith:'whatsapp-socket-auth:reset-one:'}},{key:'whatsapp-contacts:reset-one'}]}})).toBe(0);
     expect(await db.setting.count({where:{OR:[{key:{startsWith:'whatsapp-socket-auth:reset-two:'}},{key:'whatsapp-contacts:reset-two'}]}})).toBe(3);
+    expect(await db.setting.findUnique({where:{key:'whatsapp-contacts-control:reset-one'}})).toBeNull();
+    expect(await db.setting.findUnique({where:{key:'whatsapp-contacts-control:reset-two'}})).not.toBeNull();
     expect(await db.sender.findUniqueOrThrow({where:{id:'reset-one'}})).toMatchObject({organizationId:'login-reset-one',status:'CONNECTED',phone:null,lastConnectedAt:null,qrCode:null,lastError:null,encryptedCredentials:null});
     expect(await db.sender.findUniqueOrThrow({where:{id:'reset-two'}})).toMatchObject({phone:'+919876543210',encryptedCredentials:'old-web-secret'});
     expect(await db.authSession.findUnique({where:{id:'retained-login'}})).not.toBeNull();

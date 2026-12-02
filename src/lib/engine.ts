@@ -48,8 +48,15 @@ export async function assertWhatsAppLoginAvailable(tx:Prisma.TransactionClient,s
   if(await tx.job.findFirst({where:{entityId:senderId,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}}))
     throw new AppError(409,'WhatsApp is logging out. Wait for logout to finish before linking again.','WHATSAPP_LOGOUT_PENDING');
 }
+export async function lockWhatsAppContactCommands(tx:Prisma.TransactionClient,senderId:string){
+  // A changing nonce creates a real MongoDB write conflict. Rewriting an
+  // unchanged sender status is a no-op and does not serialize these commands.
+  const key=`whatsapp-contacts-control:${senderId}`,value=opaqueToken();
+  await tx.setting.upsert({where:{key},create:{key,value},update:{value}});
+}
 export async function requestWhatsAppDisconnect(senderId:string){
   const logout=await transaction(async tx=>{
+    await lockWhatsAppContactCommands(tx,senderId);
     // A retry queued before logout must never restore the account afterwards.
     await tx.job.updateMany({where:{entityId:senderId,type:{in:['CONNECT','CONTACTS']},status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
     const pending=await tx.job.findFirst({where:{entityId:senderId,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},orderBy:{createdAt:'asc'}});
@@ -494,7 +501,13 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
         const logout=await db.job.findFirst({where:{entityId:sender.id,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}});
         const reset=sender.status==='DISCONNECTED'?await db.job.findFirst({where:{entityId:sender.id,type:'DISCONNECT',status:'COMPLETED',createdAt:{gte:job.createdAt}},select:{id:true}}):null;
         if(!logout&&!reset&&sender.status!=='DISCONNECTING')await provider.connect(sender.provider==='WEB'?{requireActive:true,...(socketWhatsApp()?{interactive:false}:{})}:undefined);
-      }else if(job.type==='CONTACTS'&&sender.status==='CONNECTED'&&'refreshContacts' in provider)await (provider as import('./whatsapp').WebWhatsAppProvider).refreshContacts();else if(job.type==='DISCONNECT')await provider.disconnect();
+      }else if(job.type==='CONTACTS'){
+        const reconnecting=['CONNECTING','WAITING_LOGIN'].includes(sender.status)||sender.status==='ERROR'&&!!await db.setting.findUnique({where:{key:`whatsapp-socket-auth:${sender.id}:creds`},select:{key:true}});
+        if(reconnecting)throw new AppError(409,'WhatsApp is reconnecting. Contacts and groups will refresh after the connection returns.','DISCONNECTED');
+        // A saved refresh must not revive a logged-out account or write its old
+        // contact cache. Explicit logout also cancels pending CONTACTS jobs.
+        if(sender.status==='CONNECTED'&&'refreshContacts' in provider)await (provider as import('./whatsapp').WebWhatsAppProvider).refreshContacts();
+      }else if(job.type==='DISCONNECT')await provider.disconnect();
     }
     await db.job.updateMany({where:ownership,data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
     if(job.type==='WRITEBACK')await purgeCompletedLead(job.entityId);
@@ -515,7 +528,7 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
       if(job.type==='SYNC'){sourceChecks.delete(job.entityId);invalidateTemporarySource(job.entityId);}
       return true;
     }
-    const paused=error instanceof AppError && (['DISCONNECTED','CAPACITY','PAUSED','FEEDBACK_OFFLINE','GOOGLE_AUTH_REQUIRED','APPS_SCRIPT_AUTH','APPS_SCRIPT_UPGRADE','APPS_SCRIPT_PROTECTED','APPS_SCRIPT_LAYOUT'].includes(error.code)||(job.type==='WRITEBACK'&&error.code==='SHEET_READ_ONLY'));
+    const paused=error instanceof AppError && (['DISCONNECTED','CONTACTS_SYNC_PENDING','CAPACITY','PAUSED','FEEDBACK_OFFLINE','GOOGLE_AUTH_REQUIRED','APPS_SCRIPT_AUTH','APPS_SCRIPT_UPGRADE','APPS_SCRIPT_PROTECTED','APPS_SCRIPT_LAYOUT'].includes(error.code)||(job.type==='WRITEBACK'&&error.code==='SHEET_READ_ONLY'));
     const attempts=job.attempts+(paused?0:1);
     await db.job.updateMany({where:ownership,data:{status:attempts>=8?'DEAD':'PENDING',attempts,lockedAt:null,lockToken:null,error:error instanceof AppError?error.message:'Background operation failed; check integration configuration.',runAt:new Date(Date.now()+(paused?60000:Math.min(3600000,5000*2**attempts)))}});
   }

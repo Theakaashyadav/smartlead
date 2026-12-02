@@ -23,12 +23,13 @@ beforeEach(async()=>{
   mocks.make.mockImplementation((options:any)=>{
     const socket={options,ev:new EventEmitter(),ws:new EventEmitter(),user:{id:'919876543210:1@s.whatsapp.net'},
       end:vi.fn(),logout:vi.fn().mockResolvedValue(undefined),
-      authState:{keys:{set:vi.fn().mockResolvedValue(undefined)}},resyncAppState:vi.fn().mockResolvedValue(undefined),
+      authState:{creds:options.auth.creds,keys:{set:vi.fn().mockResolvedValue(undefined),get:vi.fn(async(type:string)=>type==='app-state-sync-version'?{critical_unblock_low:{version:1}}:{})}},resyncAppState:vi.fn().mockResolvedValue(undefined),
       signalRepository:{lidMapping:{getPNForLID:vi.fn().mockResolvedValue('919876543212@s.whatsapp.net')}},
       groupFetchAllParticipating:vi.fn().mockResolvedValue({}),
       groupMetadata:vi.fn(async(id:string)=>({id,subject:'Sales group',participants:[{id:'919876543210@s.whatsapp.net'}]})),
       onWhatsApp:vi.fn(async(number:string)=>[{exists:true,jid:`${number}@s.whatsapp.net`}]),
       sendMessage:vi.fn(async(_to:string,_body:unknown,opts:any)=>({key:{id:opts.messageId}})),
+      relayMessage:vi.fn().mockResolvedValue('private-protocol-request'),
     };mocks.instances.push(socket);return socket;
   });
 });
@@ -45,6 +46,7 @@ async function linked(){
   f.socket.ev.emit('creds.update',{registered:true});
   f.socket.ev.emit('connection.update',{connection:'open'});
   await vi.waitFor(async()=>expect(await f.provider.getConnectionStatus()).toBe('CONNECTED'));
+  await f.provider.refreshContacts();
   return f;
 }
 async function source(senderId:string,groupRecipients=false){
@@ -212,6 +214,73 @@ describe('WhatsApp QR login without Chromium',()=>{
     const f=await linked();
     f.socket.ev.emit('contacts.upsert',[{id:'919876543211@s.whatsapp.net',name:'First'},{id:'123@g.us',name:'Group'},{id:f.socket.user.id,name:'Self'},{id:'123@lid',name:'Second'}]);
     await vi.waitFor(async()=>expect((await f.provider.refreshContacts()).map(c=>c.phone).sort()).toEqual(['+919876543211','+919876543212']));
+  });
+  it('replays a legacy group-heavy cache on connection and saves actual SDK contact actions',async()=>{
+    const {processContactAction}=await import('baileys/lib/Utils/sync-action-utils.js');
+    const sender=await db.sender.create({data:{organizationId:'legacy',name:'Previously linked account',provider:'WEB'}});
+    const auth=await socketAuthState(sender.id);auth.state.creds.me={id:'919876543210:1@s.whatsapp.net',name:'Synthetic account'};await auth.saveCreds();auth.dispose();
+    const group='120363000001@g.us';
+    await db.setting.create({data:{key:`whatsapp-contacts:${sender.id}`,value:{contacts:[{phone:group,name:'Sales group',kind:'group'},{phone:'+919876543211',name:'Existing person'}],nameSyncVersion:2}}});
+    const make=mocks.make.getMockImplementation()!;
+    mocks.make.mockImplementationOnce((options:any)=>{
+      const socket=make(options);socket.groupFetchAllParticipating.mockResolvedValue({[group]:{id:group,subject:'Sales group'}});
+      socket.resyncAppState.mockImplementation(async()=>{
+        for(const result of processContactAction({fullName:'Saved office contact',lidJid:'456@lid'},'919876543212@s.whatsapp.net'))socket.ev.emit(result.event,result.data);
+      });return socket;
+    });
+    const provider=new SocketWhatsAppProvider(sender);await provider.connect();const socket=mocks.instances.at(-1);socket.ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(async()=>expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${sender.id}`}})).value).toMatchObject({nameSyncVersion:3,syncStatus:'READY',contacts:expect.arrayContaining([{phone:group,name:'Sales group',kind:'group'},{phone:'+919876543212',name:'Saved office contact',nameSource:'saved'}])}));
+    expect(socket.authState.keys.set).toHaveBeenCalledWith({'app-state-sync-version':{critical_unblock_low:null}});
+    expect(socket.sendMessage).not.toHaveBeenCalled();expect(socket.logout).not.toHaveBeenCalled();
+  });
+  it('requests missing contact-sync keys privately from its phone and resumes without losing groups',async()=>{
+    const {proto}=await import('baileys');const {processContactAction}=await import('baileys/lib/Utils/sync-action-utils.js');
+    const f=await linked(),group='120363000001@g.us',keyId=Buffer.from('synthetic-contact-key').toString('base64');
+    f.socket.groupFetchAllParticipating.mockResolvedValue({[group]:{id:group,subject:'Sales group'}});
+    f.socket.authState.keys.get.mockResolvedValue({});
+    f.socket.resyncAppState.mockImplementation(async()=>{
+      await f.socket.options.auth.keys.get('app-state-sync-key',[keyId]);
+      f.socket.options.logger.warn({name:'critical_unblock_low',error:'private-key-error'},'critical_unblock_low blocked on missing key from v0, parking after 3 attempts');
+    });
+    await expect(f.provider.refreshContacts()).rejects.toMatchObject({code:'CONTACTS_SYNC_PENDING'});
+    expect(f.socket.relayMessage).toHaveBeenCalledWith('919876543210@s.whatsapp.net',{protocolMessage:{type:proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,appStateSyncKeyRequest:{keyIds:[{keyId:Buffer.from('synthetic-contact-key')}]}}},expect.objectContaining({additionalAttributes:{category:'peer',push_priority:'high_force'}}));
+    expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({nameSyncVersion:1,syncStatus:'WAITING_PHONE',error:expect.stringContaining('phone'),contacts:expect.arrayContaining([{phone:group,name:'Sales group',kind:'group'}])});
+    await expect(f.provider.refreshContacts()).rejects.toMatchObject({code:'CONTACTS_SYNC_PENDING'});expect(f.socket.relayMessage).toHaveBeenCalledOnce();
+    await f.socket.options.auth.keys.set({'app-state-sync-key':{[keyId]:{keyData:Buffer.alloc(32,1)}}});
+    f.socket.authState.keys.get.mockResolvedValue({critical_unblock_low:{version:2}});
+    f.socket.resyncAppState.mockImplementation(async()=>{
+      await f.socket.options.auth.keys.get('app-state-sync-key',[keyId]);
+      for(const result of processContactAction({fullName:'Recovered saved contact'},'919876543211@s.whatsapp.net'))f.socket.ev.emit(result.event,result.data);
+    });
+    f.socket.ev.emit('creds.update',{myAppStateKeyId:keyId});
+    await vi.waitFor(async()=>expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({nameSyncVersion:3,syncStatus:'READY',error:null,contacts:expect.arrayContaining([{phone:group,name:'Sales group',kind:'group'},{phone:'+919876543211',name:'Recovered saved contact',nameSource:'saved'}])}));
+    expect(f.socket.sendMessage).not.toHaveBeenCalled();expect(f.socket.logout).not.toHaveBeenCalled();expect(await f.provider.getConnectionStatus()).toBe('CONNECTED');
+  });
+  it('retries a failed key request and never reports an unavailable address book as hydrated',async()=>{
+    const f=await linked(),keyId=Buffer.from('retry-key').toString('base64');
+    f.socket.authState.keys.get.mockResolvedValue({});
+    f.socket.resyncAppState.mockImplementation(async()=>{await f.socket.options.auth.keys.get('app-state-sync-key',[keyId]);});
+    f.socket.relayMessage.mockRejectedValueOnce(new Error('Peer unavailable'));
+    await expect(f.provider.refreshContacts()).rejects.toMatchObject({code:'CONTACTS_SYNC_PENDING'});
+    expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({nameSyncVersion:1,syncStatus:'WAITING_PHONE',error:expect.stringContaining('could not request')});
+    await expect(f.provider.refreshContacts()).rejects.toMatchObject({code:'CONTACTS_SYNC_PENDING'});expect(f.socket.relayMessage).toHaveBeenCalledTimes(2);
+  });
+  it('uses history-provided LID mappings to expose saved contacts alongside groups',async()=>{
+    const f=await linked();f.socket.signalRepository.lidMapping.getPNForLID.mockResolvedValue(undefined);
+    f.socket.ev.emit('messaging-history.set',{contacts:[{id:'777@lid',name:'History contact'}],messages:[],chats:[],lidPnMappings:[{lid:'777@lid',pn:'919876543211@s.whatsapp.net'}]});
+    await vi.waitFor(async()=>expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({contacts:expect.arrayContaining([{phone:'+919876543211',name:'History contact',nameSource:'saved'}])}));
+  });
+  it('ignores a retired socket reporting a blocked sync during the new contact refresh',async()=>{
+    const f=await linked();
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:515}}}});
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2),{timeout:3000});
+    const fresh=mocks.instances[1];fresh.resyncAppState.mockImplementation(async()=>{
+      f.socket.options.logger.warn({name:'critical_unblock_low'},'critical_unblock_low blocked on missing key from v0, parking after 3 attempts');
+    });
+    fresh.ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(async()=>expect(await f.provider.getConnectionStatus()).toBe('CONNECTED'));
+    await expect(f.provider.refreshContacts()).resolves.toEqual([]);
+    expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({syncStatus:'READY',nameSyncVersion:3,error:null});
   });
   it('loads group names alongside contacts and removes groups after leaving or refreshing membership',async()=>{
     const f=await linked();const id='120363000001@g.us',oldId='919876543210-1234567890@g.us';

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { db } from './db';
 import { AppError, audit, encrypt, opaqueToken, safeUser } from './security';
-import { assertWhatsAppLoginAvailable, enqueue, refreshSimpleQueuedMessages, requestWhatsAppDisconnect, restartUnsentSheetLeads, synchronizeSheet, transaction, updateLeadSheetNow } from './engine';
+import { assertWhatsAppLoginAvailable, enqueue, lockWhatsAppContactCommands, refreshSimpleQueuedMessages, requestWhatsAppDisconnect, restartUnsentSheetLeads, synchronizeSheet, transaction, updateLeadSheetNow } from './engine';
 import { inspectSpreadsheet, sheetProvider, verifyGoogleSheetEditor, type SheetProvider, type SourceRow } from './google';
 import { attachAuthorizedSheet, googleOAuthConfiguration, startGoogleAuthorization } from './google-oauth';
 import { requiredWhatsappDestinationSchema, projectNameSchema, whatsappDestinationSchema } from './validation';
@@ -105,7 +105,18 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   }
   if(route==='contacts/refresh'&&method==='POST'){
     const account=await simpleSender(organizationId);if(account?.status!=='CONNECTED')throw new AppError(409,'Connect WhatsApp first.');
-    await enqueue(db,'CONTACTS',account.id,`simple:contacts:${account.id}:${Math.floor(Date.now()/10000)}`);return {refreshing:true};
+    await transaction(async tx=>{
+      await lockWhatsAppContactCommands(tx,account.id);
+      const sender=await tx.sender.findUniqueOrThrow({where:{id:account.id}});
+      if(sender.status!=='CONNECTED')throw new AppError(409,'Connect WhatsApp first.');
+      const pending=await tx.job.findFirst({where:{entityId:account.id,type:'CONTACTS',status:{in:['PENDING','PROCESSING']}},orderBy:{createdAt:'asc'}});
+      if(pending){
+        if(pending.status==='PENDING')await tx.job.update({where:{id:pending.id},data:{runAt:new Date(0)}});
+      }else{
+        const job=await enqueue(tx,'CONTACTS',account.id,`simple:contacts:${account.id}:${opaqueToken()}`);
+        await tx.job.update({where:{id:job.id},data:{runAt:new Date(0)}});
+      }
+    });return {refreshing:true};
   }
   if(route==='sheets/script'&&method==='POST'){
     const data=z.object({url:z.string().max(500).optional(),sheetId:z.string().optional()}).refine(value=>!!(value.url||value.sheetId),'Paste a sheet link first.').parse(await input());

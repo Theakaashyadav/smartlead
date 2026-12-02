@@ -14,6 +14,7 @@ import { ConnectionArt } from './connection-art';
 import { TestLeadFlow } from './test-lead-flow';
 import { FeedbackLinkToggle } from './feedback-link-toggle';
 import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
+import { WhatsAppContactFilters, whatsAppContactOptions, type WhatsAppContactFilter } from './whatsapp-contact-options';
 import { useWhatsAppConnection, type WhatsAppAccount } from './use-whatsapp-connection';
 
 type SheetSummary={id:string;name:string;project?:string;sendFeedbackLink?:boolean;worksheetName:string;googleAuthorized?:boolean;appsScriptConnected?:boolean;lastSyncAt:string|null;lastSyncError:string|null;pollInterval?:number;leadCount:number;enabled:boolean;executiveNotificationPhone?:string|null;notificationPhone?:string|null;recipients:Array<WhatsAppContact&{leadCount?:number}>;delivery?:{submitted:number;queued:number;failed:number;error:string|null};sentNotificationError?:string|null;writeback?:{pending:number;failed:number;error:string|null}};
@@ -140,6 +141,7 @@ function RecipientPicker({sheet,connected,onClose,onSaved}:{sheet:SheetSummary;c
   const [notificationPhone,setNotificationPhone]=useState(sheet.notificationPhone||'');
   const [step,setStep]=useState<'recipients'|'executive'|'notifications'>('recipients');
   const [search,setSearch]=useState('');const [phone,setPhone]=useState('');const [name,setName]=useState('');const [busy,setBusy]=useState(false);const [loading,setLoading]=useState(true);const [error,setError]=useState('');const [contactsError,setContactsError]=useState('');
+  const [contactFilter,setContactFilter]=useState<WhatsAppContactFilter>('all');
   useEffect(()=>{
     if(!connected){setLoading(false);return;}
     let active=true;
@@ -153,16 +155,18 @@ function RecipientPicker({sheet,connected,onClose,onSaved}:{sheet:SheetSummary;c
     const timer=setInterval(fetchContacts,4000);return()=>{active=false;clearInterval(timer);};
   },[connected]);
   function toggle(person:WhatsAppContact){setSelected(s=>s.some(p=>p.phone===person.phone)?s.filter(p=>p.phone!==person.phone):[...s,{...person,leadCount:1}]);}
-  async function refreshContacts(){setContactsError('');try{await api('simple/contacts/refresh','POST');}catch(e){setContactsError(message(e));}}
+  async function refreshContacts(){setContactsError('');try{await api('simple/contacts/refresh','POST');const data=await api<{contacts:WhatsAppContact[];error?:string|null}>('simple/contacts');setContacts(data.contacts);setContactsError(data.error||'');}catch(e){setContactsError(message(e));}}
   function addNumber(){const value=phone.trim();if(!/^\+?[\d\s()-]{7,25}$/.test(value)){setError('Enter a valid phone number, including country code.');return;}const digits=value.replace(/\D/g,'');const number=value.startsWith('+')?`+${digits}`:digits.length===10?`+91${digits}`:`+${digits}`;if(selected.some(p=>p.phone===number)){setError('This number is already selected.');return;}const person={name:name.trim()||contacts.find(c=>c.phone===number)?.name||number,phone:number,leadCount:1};setSelected(s=>[...s,person]);setPhone('');setName('');setError('');}
   async function save(e:React.FormEvent){e.preventDefault();setError('');if(step==='recipients'){setStep('executive');return;}if(step==='executive'){setStep('notifications');return;}setBusy(true);try{await api(`simple/sheets/${sheet.id}/recipients`,'PUT',{recipients:selected.map(({name,phone,leadCount})=>({name,phone,leadCount:Number(leadCount)})),executiveNotificationPhone:executiveNotificationPhone.trim()||null,notificationPhone:notificationPhone.trim()||null});await onSaved();}catch(e){setError(message(e));}finally{setBusy(false);}}
-  const people=[...contacts,...selected.filter(s=>!contacts.some(c=>c.phone===s.phone))].filter(c=>`${c.name} ${isWhatsAppGroup(c.phone)?'group':c.phone}`.toLowerCase().includes(search.toLowerCase()));
+  const available=[...contacts,...selected.filter(s=>!contacts.some(c=>c.phone===s.phone))];
+  const people=whatsAppContactOptions(available,search,contactFilter);
   return <Modal title={step==='recipients'?'Who should receive these leads?':step==='executive'?'Send lead notifications to an executive?':'Where should your sent notifications go?'} description={`${sheet.name} · ${sheet.worksheetName}`} onClose={busy?()=>{}:onClose}>
     {!connected?<div className="simple-modal-empty"><MessageCircle size={36}/><h3>Connect WhatsApp first</h3><p>Your WhatsApp contacts and groups will appear here after you link your account.</p><Link href="/whatsapp" className="btn primary" onClick={onClose}>Connect WhatsApp<ArrowRight size={16}/></Link></div>:<form className="simple-form" onSubmit={save}>
       {error&&<div role="alert" className="alert error">{error}</div>}
       {contactsError&&<div role="alert" className="alert error">{contactsError}</div>}
       {step==='recipients'?<>
       <div className="simple-recipient-search"><Search size={17}/><input aria-label="Search WhatsApp contacts and groups" placeholder="Search contacts and groups" value={search} onChange={e=>setSearch(e.target.value)}/><Button type="button" variant="ghost" aria-label="Refresh contacts and groups" onClick={refreshContacts}><RefreshCw size={16}/></Button></div>
+      <WhatsAppContactFilters contacts={available} value={contactFilter} onChange={setContactFilter} label="Lead recipient contact types"/>
       <p className="simple-share-note">Choose contacts or WhatsApp groups in the order they should receive leads. Contact names and group names come from your linked WhatsApp.</p>
       <div className="simple-contact-list">{loading?<p>Loading WhatsApp contacts and groups…</p>:people.length?people.map(person=>{
         const order=selected.findIndex(p=>p.phone===person.phone);
@@ -170,7 +174,7 @@ function RecipientPicker({sheet,connected,onClose,onSaved}:{sheet:SheetSummary;c
           <label className="simple-contact-choice"><input type="checkbox" checked={order>=0} onChange={()=>toggle(person)}/><span className="simple-contact-avatar">{isWhatsAppGroup(person.phone)?<Users size={18}/>:(person.name[0]||'#').toUpperCase()}</span><span className="simple-contact-details"><strong>{person.name}</strong><small>{isWhatsAppGroup(person.phone)?'WhatsApp group':person.phone}</small></span>{order>=0&&<span className="simple-contact-order">{order+1}</span>}</label>
           {order>=0&&<label className="simple-recipient-count"><span>Leads / turn</span><input type="number" required min={1} max={1000} step={1} aria-label={`Leads per turn for ${person.name}`} value={selected[order].leadCount} onChange={event=>{const value=event.target.value===''?'':Number(event.target.value);setSelected(current=>current.map(p=>p.phone===person.phone?{...p,leadCount:value}:p));}}/></label>}
         </div>;
-      }):<p>{search?'No matching contacts or groups. Add a contact number below.':'Your contacts and groups will appear here. You can also add a contact number below.'}</p>}</div>
+      }):<p>{search?'No matching contacts or groups. Add a contact number below.':contactFilter==='contacts'?'No contacts found. Refresh or add a phone number below.':contactFilter==='groups'?'No groups found. Refresh contacts and groups.':'Your contacts and groups will appear here. You can also add a contact number below.'}</p>}</div>
       <div className="simple-add-number"><h3>Number not listed? Add it here.</h3><div><input aria-label="Recipient name" placeholder="Name (optional)" value={name} maxLength={100} onChange={e=>setName(e.target.value)}/><input aria-label="Recipient phone number" placeholder="+91 phone number" type="tel" value={phone} onChange={e=>setPhone(e.target.value)}/><Button type="button" onClick={addNumber} disabled={!phone.trim()}><Plus size={16}/>Add</Button></div><small>A new conversation starts automatically when their first lead is sent.</small></div>
       {selected.length>0&&<div className="simple-selected-order"><strong>{selected.length} selected</strong><p>{selected.map(p=>`${p.name} (${p.leadCount||'…'} ${p.leadCount===1?'lead':'leads'})`).join(' → ')} → repeat</p></div>}
       <Button type="submit" variant="primary" disabled={!selected.length}>Next: executive notifications<ArrowRight size={17}/></Button><p className="simple-fine-print">Saving recipients rechecks the sheet and starts with its first unsent row. To resend a lead, clear its Sent Status in the sheet before saving here. Each contact or group gets their lead count, then the cycle repeats.</p>

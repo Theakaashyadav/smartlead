@@ -8,6 +8,7 @@ import type { TestLeadFlow as TestFlow } from '@/lib/test-lead-flow';
 import { isWhatsAppGroup, whatsappDestinationLabel, type WhatsAppContact } from '@/lib/simple-shared';
 import { api, Button, Modal } from './ui';
 import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
+import { WhatsAppContactFilters, whatsAppContactOptions, type WhatsAppContactFilter } from './whatsapp-contact-options';
 
 type Step='recipients'|'executive'|'owner'|'progress';
 type Draft={requestId:string;step:Step;recipients:WhatsAppContact[];executiveNotificationPhone:string;notificationPhone:string;run:TestFlow|null;watchId:string|null;savedAt:number};
@@ -40,6 +41,7 @@ async function readTest(id:string):Promise<TestFlow|null>{
 export function TestLeadFlow({organizationId,connected,workerRunning,workerMessage,onClose}:{organizationId:string;connected:boolean;workerRunning:boolean;workerMessage?:string|null;onClose:()=>void}){
   const [draft,setDraft]=useState<Draft>(()=>restoreDraft(organizationId));
   const [contacts,setContacts]=useState<WhatsAppContact[]>([]);const [search,setSearch]=useState('');
+  const [contactFilter,setContactFilter]=useState<WhatsAppContactFilter>('all');
   const [contactsLoading,setContactsLoading]=useState(true);const [contactsError,setContactsError]=useState('');
   const [name,setName]=useState('');const [phone,setPhone]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');
   const sending=useRef(false);
@@ -57,7 +59,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
   },[connected]);
   async function refreshContacts(){
     setContactsError('');
-    try{await api('simple/contacts/refresh','POST');}catch(error){setContactsError(errorMessage(error));}
+    try{await api('simple/contacts/refresh','POST');const value=await api<{contacts:WhatsAppContact[];error?:string|null}>('simple/contacts');setContacts(value.contacts);setContactsError(value.error||'');}catch(error){setContactsError(errorMessage(error));}
   }
   useEffect(()=>{
     if(!watchId||busy||terminal(run))return;
@@ -115,7 +117,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
     }catch(error){setError(errorMessage(error));}
   }
   const title=step==='progress'?'Test lead flow':step==='recipients'?'Who should receive the test lead?':step==='executive'?'Executive test notification':'Your test notification';
-  const people=contacts.filter(person=>`${person.name} ${person.phone} ${isWhatsAppGroup(person.phone)?'group':'contact'}`.toLowerCase().includes(search.toLowerCase()));
+  const people=whatsAppContactOptions(contacts,search,contactFilter);
   const close=()=>{if(!busy)onClose();};
   const firstRecipient=recipients[0]?.name||'Recipient Name';
   return <Modal title={title} description="Try the WhatsApp flow without connecting a sheet." onClose={close}>
@@ -140,6 +142,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
       {step==='recipients'?<>
         <p className="simple-share-note">Choose up to 10 contacts or groups. Each receives one sample lead, followed by a notification to the executive destination and then to yours.</p>
         <div className="simple-recipient-search"><input aria-label="Search test contacts and groups" placeholder="Search contacts and groups" value={search} onChange={event=>setSearch(event.target.value)}/><Button type="button" variant="ghost" aria-label="Refresh test contacts and groups" onClick={refreshContacts}><RefreshCw size={16}/></Button></div>
+        <WhatsAppContactFilters contacts={contacts} value={contactFilter} onChange={setContactFilter} label="Test recipient contact types"/>
         <div className="simple-contact-list">{contactsLoading?<p>Loading WhatsApp contacts and groups…</p>:people.length?people.map(person=><label key={person.phone} className={`simple-contact simple-contact-choice ${recipients.some(recipient=>recipient.phone===person.phone)?'selected':''}`}><input type="checkbox" checked={recipients.some(recipient=>recipient.phone===person.phone)} disabled={recipients.length>=10&&!recipients.some(recipient=>recipient.phone===person.phone)} onChange={()=>toggle(person)}/><span className="simple-contact-details"><strong>{person.name}</strong><small>{isWhatsAppGroup(person.phone)?'WhatsApp group':person.phone}</small></span></label>):<p>{search?'No matching contacts or groups.':'Refresh to load your WhatsApp contacts and groups, or add a phone number below.'}</p>}</div>
         <div className="simple-add-number"><h3>Add a test recipient</h3><div><input aria-label="Test recipient name" maxLength={100} placeholder="Name (optional)" value={name} onChange={event=>setName(event.target.value)}/><input aria-label="Test recipient phone number" type="tel" maxLength={40} placeholder="+91 phone number" value={phone} onChange={event=>setPhone(event.target.value)}/><Button type="button" disabled={!phone.trim()||recipients.length>=10} onClick={addRecipient}><Plus size={16}/>Add recipient</Button></div></div>
         {recipients.length>0&&<div className="simple-test-selected" aria-label="Selected test recipients">{recipients.map(person=><div key={person.phone}><span><strong>{person.name}</strong><small>{isWhatsAppGroup(person.phone)?'WhatsApp group':person.phone}</small></span><Button type="button" variant="ghost" aria-label={`Remove ${person.name}`} onClick={()=>toggle(person)}><X size={16}/></Button></div>)}</div>}
