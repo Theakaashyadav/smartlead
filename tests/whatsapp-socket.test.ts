@@ -21,7 +21,7 @@ beforeEach(async()=>{
   mocks.instances.length=0;mocks.make.mockReset();mocks.write.mockReset().mockResolvedValue(undefined);
   mocks.version.mockReset().mockResolvedValue({version:[2,3000,1056942037],isLatest:true});
   mocks.make.mockImplementation((options:any)=>{
-    const socket={options,ev:new EventEmitter(),user:{id:'919876543210:1@s.whatsapp.net'},
+    const socket={options,ev:new EventEmitter(),ws:new EventEmitter(),user:{id:'919876543210:1@s.whatsapp.net'},
       end:vi.fn(),logout:vi.fn().mockResolvedValue(undefined),
       authState:{keys:{set:vi.fn().mockResolvedValue(undefined)}},resyncAppState:vi.fn().mockResolvedValue(undefined),
       signalRepository:{lidMapping:{getPNForLID:vi.fn().mockResolvedValue('919876543212@s.whatsapp.net')}},
@@ -126,6 +126,68 @@ describe('WhatsApp QR login without Chromium',()=>{
     f.socket.ev.emit('connection.update',{qr:'private-pairing-qr'});
     await vi.waitFor(async()=>expect((await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).status).toBe('WAITING_QR'));
     expect(await f.provider.getQRCode()).toMatch(/^data:image\/png;base64,/);
+  });
+  it('preserves the actual paired identity through the 515 restart and a subsequent timeout',async()=>{
+    const f=await fixture();f.socket.ev.emit('connection.update',{qr:'initial-private-qr'});
+    await vi.waitFor(async()=>expect(await f.provider.getQRCode()).toMatch(/^data:image\/png;base64,/));
+    // rc14 configures a pairing using me/account; it leaves registered false.
+    f.socket.ev.emit('creds.update',{me:{id:f.socket.user.id,name:'Linked account'}});
+    f.socket.ev.emit('connection.update',{isNewLogin:true});
+    f.socket.ev.emit('connection.update',{qr:'late-old-qr'});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'WAITING_LOGIN',qrCode:null}));
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:515}}}});
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(2),{timeout:3000});
+    const restored=mocks.instances[1];
+    expect(restored.options.auth.creds.registered).toBe(false);expect(restored.options.auth.creds.me.id).toBe(f.socket.user.id);
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'WAITING_LOGIN'});
+    restored.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:408}}}});
+    await vi.waitFor(()=>expect(mocks.make).toHaveBeenCalledTimes(3),{timeout:3000});
+    mocks.instances[2].ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTED',qrCode:null}));
+  });
+  it('never replays stale credential counters after a slow earlier save completes',async()=>{
+    const f=await fixture(),upsert=db.setting.upsert.bind(db.setting);
+    let finishFirst!:()=>void,finishSecond!:()=>void;
+    const first=new Promise<void>(resolve=>{finishFirst=resolve;}),second=new Promise<void>(resolve=>{finishSecond=resolve;});let saving=0;
+    vi.spyOn(db.setting,'upsert').mockImplementation((input:any)=>{
+      if(input.where.key===`whatsapp-socket-auth:${f.sender.id}:creds`){
+        saving++;if(saving===1)return first.then(()=>upsert(input)) as ReturnType<typeof db.setting.upsert>;
+        if(saving===2)return second.then(()=>upsert(input)) as ReturnType<typeof db.setting.upsert>;
+      }
+      return upsert(input);
+    });
+    const sdkUpdate=(nextPreKeyId:number)=>{
+      const update={nextPreKeyId,firstUnuploadedPreKeyId:nextPreKeyId};
+      Object.assign(f.socket.options.auth.creds,update);f.socket.ev.emit('creds.update',update);
+    };
+    sdkUpdate(1);await vi.waitFor(()=>expect(saving).toBe(1));
+    sdkUpdate(813);sdkUpdate(1625);
+    expect(f.socket.options.auth.creds.nextPreKeyId).toBe(1625);
+    finishFirst();
+    try{
+      await vi.waitFor(()=>expect(saving).toBe(2));
+      expect(f.socket.options.auth.creds.nextPreKeyId).toBe(1625);
+    }finally{finishSecond();}
+    await vi.waitFor(()=>expect(saving).toBe(3));
+    const restored=await socketAuthState(f.sender.id);
+    expect(restored.state.creds.nextPreKeyId).toBe(1625);
+  });
+  it('reports authenticated setup safely and renews the watchdog only when key setup progresses',async()=>{
+    const timers=vi.spyOn(globalThis,'setTimeout'),clear=vi.spyOn(globalThis,'clearTimeout');
+    const logs=vi.spyOn(console,'info').mockImplementation(()=>{});const f=await fixture();
+    const deadlines=()=>timers.mock.calls.flatMap((call,index)=>call[1]===60000?[timers.mock.results[index].value]:[]);
+    const initial=deadlines().at(-1);f.socket.ws.emit('CB:success',{attrs:{lid:'private-lid',t:'123'}});
+    expect(clear).toHaveBeenCalledWith(initial);expect(deadlines()).toHaveLength(2);
+    f.socket.options.logger.info({count:812,secret:'private-ratchet-key',node:{private:'sensitive-auth'}},'uploading pre-keys');
+    f.socket.options.logger.debug({requestedCount:812,secret:'private-ratchet-key'},'generating pre-keys with requested count');
+    expect(deadlines()).toHaveLength(4);
+    f.socket.ws.emit('frame',{private:'keepalive'});expect(deadlines()).toHaveLength(4);
+    expect(JSON.stringify(logs.mock.calls)).toContain('PERSISTING_KEYS');expect(JSON.stringify(logs.mock.calls)).toContain('812');
+    expect(JSON.stringify(logs.mock.calls)).not.toMatch(/private-ratchet-key|sensitive-auth|private-lid/);
+    expect(await f.provider.getConnectionStatus()).toBe('DISCONNECTED');
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTING'});
+    f.socket.ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(async()=>expect(await f.provider.getConnectionStatus()).toBe('CONNECTED'));
   });
   it('restarts a stalled login with its saved identity and ignores the retired socket',async()=>{
     const timers=vi.spyOn(globalThis,'setTimeout');const f=await fixture();
@@ -270,6 +332,18 @@ describe('WhatsApp QR login without Chromium',()=>{
     f.socket.ev.emit('connection.update',{qr:'stale-qr'});
     mocks.instances[1].ev.emit('connection.update',{connection:'open'});
     await vi.waitFor(async()=>expect((await db.sender.findUniqueOrThrow({where:{id:f.sender.id}}))).toMatchObject({status:'CONNECTED',qrCode:null}));
+  });
+  it('ignores a late open from a closed transport before the retry starts',async()=>{
+    const f=await fixture();
+    f.socket.ev.emit('creds.update',{me:{id:f.socket.user.id,name:'Synthetic linked account'}});
+    const updates=vi.spyOn(db.sender,'updateMany');
+    f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:515}}}});
+    f.socket.ev.emit('connection.update',{connection:'open'});
+    await vi.waitFor(()=>expect(updates).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({status:'CONNECTING'})})));
+    expect(mocks.make).toHaveBeenCalledOnce();
+    expect(await f.provider.getConnectionStatus()).toBe('DISCONNECTED');
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'CONNECTING',lastConnectedAt:null});
+    expect(updates.mock.calls.some(call=>(call[0] as any)?.data?.status==='CONNECTED')).toBe(false);
   });
   it('removes only the selected connection on explicit logout',async()=>{
     const f=await linked();const other=await socketAuthState('another-account');await other.saveCreds();

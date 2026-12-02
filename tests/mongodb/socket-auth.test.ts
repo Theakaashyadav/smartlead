@@ -1,0 +1,44 @@
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
+import pino from 'pino';
+import { db } from '@/lib/db';
+import { closeMongoStorage, mongoDatabase } from '@/lib/mongo-storage';
+import { clearSocketAuth, socketAuthState } from '@/lib/whatsapp-socket-auth';
+
+afterEach(()=>vi.restoreAllMocks());
+afterAll(async()=>{await db.$disconnect();await closeMongoStorage();});
+
+it('commits all 812 SDK pre-keys encrypted, restores them through Prisma, and deletes only the selected account',async()=>{
+  const {addTransactionCapability,getNextPreKeysNode,INITIAL_PREKEY_COUNT}=await import('baileys');
+  const id='mongo-prekeys-batch',prefix=`whatsapp-socket-auth:${id}:`;
+  await db.setting.deleteMany({where:{key:{startsWith:prefix}}});
+  const other=await socketAuthState('mongo-prekeys-other');await other.saveCreds();
+  const auth=await socketAuthState(id);
+  auth.state.creds.me={id:'919876543210:1@s.whatsapp.net',name:'Synthetic linked account'};
+  await auth.saveCreds();
+  const keys=addTransactionCapability(auth.state.keys,pino({level:'silent'}),{maxCommitRetries:1,delayBetweenTriesMs:0});
+  const result=await keys.transaction(()=>getNextPreKeysNode({creds:auth.state.creds,keys},INITIAL_PREKEY_COUNT),'upload-pre-keys');
+  Object.assign(auth.state.creds,result.update);await auth.saveCreds();
+  expect(INITIAL_PREKEY_COUNT).toBe(812);
+  expect(await db.setting.count({where:{key:{startsWith:`${prefix}pre-key:`}}})).toBe(812);
+  const database=await mongoDatabase();
+  const stored=await database.collection('settings').findOne({_id:{$regex:`^${prefix}pre-key:`}} as never);
+  expect(stored?.value).toEqual({encrypted:expect.any(String)});
+  expect(JSON.stringify(stored?.value)).not.toContain('private');
+  const ids=Array.from({length:812},(_,index)=>String(index+1));
+  const expected=await auth.state.keys.get('pre-key',ids);auth.dispose();
+  const restored=await socketAuthState(id),reads=vi.spyOn(db.setting,'findMany');
+  expect(restored.state.creds.noiseKey).toEqual(auth.state.creds.noiseKey);
+  expect(restored.state.creds.me?.id).toBe(auth.state.creds.me.id);
+  expect(restored.state.creds.nextPreKeyId).toBe(813);
+  expect(restored.state.creds.firstUnuploadedPreKeyId).toBe(813);
+  expect(await restored.state.keys.get('pre-key',ids)).toEqual(expected);
+  expect(reads).toHaveBeenCalledOnce();
+  expect(reads.mock.calls[0][0]?.where?.key).toMatchObject({in:expect.arrayContaining([expect.stringContaining(`${prefix}pre-key:`)])});
+  await restored.state.keys.set({'pre-key':{'1':null,'812':null}});
+  expect(await db.setting.count({where:{key:{startsWith:`${prefix}pre-key:`}}})).toBe(810);
+  expect(await restored.state.keys.get('pre-key',['1','812'])).toEqual({});
+  restored.dispose();await clearSocketAuth(id);
+  expect(await db.setting.count({where:{key:{startsWith:prefix}}})).toBe(0);
+  expect(await db.setting.count({where:{key:'whatsapp-socket-auth:mongo-prekeys-other:creds'}})).toBe(1);
+  other.dispose();await clearSocketAuth('mongo-prekeys-other');
+});

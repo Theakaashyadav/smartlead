@@ -179,6 +179,9 @@ describe('sheet-free test lead flow',()=>{
   });
   it('runs through the durable worker queue without any sheet jobs or real provider calls',async()=>{
     const f=await fixture();await f.create();vi.spyOn(whatsapp,'whatsappProvider').mockReturnValue(f.provider);
+    const queued=await db.job.findFirstOrThrow({where:{type:'TEST_FLOW',organizationId:f.admin.organizationId}});
+    // Exercise an explicitly due job, independent of database/JS clock precision.
+    await db.job.update({where:{id:queued.id},data:{runAt:new Date(0)}});
     expect(await drainJobs(1,0,f.admin.organizationId,()=>true,['TEST_FLOW'])).toBe(1);
     const job=await db.job.findFirstOrThrow({where:{type:'TEST_FLOW'}});expect(job.status).toBe('COMPLETED');
     await processJob(job.id);expect(f.send).toHaveBeenCalledTimes(3);expect((await f.read()).status).toBe('COMPLETED');

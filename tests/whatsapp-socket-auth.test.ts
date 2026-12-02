@@ -48,9 +48,21 @@ describe('encrypted browserless WhatsApp authentication',()=>{
       if(input.where.key.startsWith('whatsapp-socket-auth:one:')){writing=true;return blocked.then(()=>upsert(input)) as ReturnType<typeof db.setting.upsert>;}
       return upsert(input);
     });
-    const pending=auth.state.keys.set({session:{running:Buffer.from('running-session')}});
+    auth.state.creds.advSecretKey='changed-auth-secret';
+    const pending=auth.saveCreds();
     await vi.waitFor(()=>expect(writing).toBe(true));auth.dispose();
     const clear=clearSocketAuth('one');release();await Promise.all([pending,clear]);
     expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:one:'}}})).toBe(0);
+  });
+  it('returns committed key snapshots without rereading storage or exposing mutable cached buffers',async()=>{
+    const auth=await socketAuthState('one');const value=Buffer.from('saved-session');
+    await auth.state.keys.set({session:{cached:value}});value.fill(0);
+    const reads=vi.spyOn(db.setting,'findMany');
+    const first=await auth.state.keys.get('session',['cached']);
+    expect(first.cached).toEqual(Buffer.from('saved-session'));first.cached.fill(0);
+    expect((await auth.state.keys.get('session',['cached'])).cached).toEqual(Buffer.from('saved-session'));
+    expect(reads).not.toHaveBeenCalled();
+    const restored=await socketAuthState('one');
+    expect((await restored.state.keys.get('session',['cached'])).cached).toEqual(Buffer.from('saved-session'));
   });
 });

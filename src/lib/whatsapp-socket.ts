@@ -13,7 +13,8 @@ import { UncertainDelivery, type SendInput, type WhatsAppProvider } from './what
 import { redactSessionLogs } from './session-log-redaction';
 
 type Session = {
-  id: string; stopped: boolean; connected: boolean; attempts: number;
+  id: string; stopped: boolean; connected: boolean; attempts: number; pairing: boolean;
+  phase: string;
   auth?: Awaited<ReturnType<typeof socketAuthState>>; socket?: WASocket;
   opening?: Promise<void>; retry?: ReturnType<typeof setTimeout>; deadline?: ReturnType<typeof setTimeout>;
   events: Promise<void>; background: Promise<void>; warming?: Promise<void>;
@@ -31,7 +32,7 @@ const CONNECTION_TIMEOUT_MS = 60000;
 const VERSION_CACHE_MS = 15 * 60000;
 let versionCache: { version: WAVersion; expiresAt: number } | undefined;
 let versionLookup: Promise<{ version: WAVersion; verified: boolean }> | undefined;
-const logger = pino({ level: 'silent' });
+const hasLinkedIdentity = (session: Session) => !!(session.auth?.state.creds.me?.id || session.auth?.state.creds.registered);
 const providerId = (senderId: string, id: string) => `socket:${senderId}:${id}`;
 const phoneFromJid = (jid?: string | null) => {
   if (!jid || !/^(?:\d+)(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/.test(jid)) return null;
@@ -199,27 +200,66 @@ async function open(session: Session) {
   redactSessionLogs();
   const { default: makeWASocket, DisconnectReason } = await import('baileys');
   if (session.stopped) return;
+  const startedAt = Date.now();
+  let pairingApproved = false;
+  let closed = false;
+  let socket: WASocket | undefined;
+  let refreshDeadline = () => {};
+  const phase = (name: string, details: { count?: number; statusCode?: number } = {}) => {
+    if (session.stopped || socket && session.socket !== socket || session.phase === name) return;
+    session.phase = name;
+    console.info(JSON.stringify({ event: 'whatsapp_connection_phase', senderId: session.id, phase: name, elapsedMs: Date.now() - startedAt, ...details }));
+    // Measure a stalled setup phase, rather than total time since websocket
+    // creation. Keepalives and unrelated sync traffic never extend this limit.
+    if (['AUTHENTICATED_INITIALIZING', 'UPLOADING_KEYS', 'PERSISTING_KEYS', 'KEYS_UPLOADED'].includes(name)) refreshDeadline();
+  };
+  // Baileys logs contain JIDs, QR payloads and private key material. Translate
+  // only fixed lifecycle messages; never forward its objects or error text.
+  const logger = pino({ level: 'debug', hooks: { logMethod(args) {
+    const message = typeof args[0] === 'string' ? args[0] : args[1];
+    const names: Record<string, string> = {
+      'connected to WA': 'TRANSPORT_OPEN',
+      'not logged in, attempting registration...': 'REQUESTING_QR',
+      'logging in...': 'AUTHENTICATING',
+      'pair success recv': 'PAIRING_APPROVED',
+      'uploading pre-keys': 'UPLOADING_KEYS',
+      'generating pre-keys with requested count': 'PERSISTING_KEYS',
+      'uploaded pre-keys successfully': 'KEYS_UPLOADED',
+      'Failed to check/upload pre-keys during initialization': 'KEY_SETUP_FAILED',
+      'failed to send initial passive iq': 'INITIALIZATION_QUERY_FAILED',
+      'failed to run digest after login': 'KEY_CHECK_FAILED',
+      'opened connection to WA': 'SOCKET_READY',
+    };
+    if (typeof message === 'string' && names[message]) {
+      const count = typeof args[0] === 'object' && args[0] !== null && 'count' in args[0] && typeof args[0].count === 'number' ? args[0].count : undefined;
+      phase(names[message], count === undefined ? {} : { count });
+    }
+  } } });
   // The release's bundled revision can be rejected with 405 before any QR.
   // Ask WhatsApp for its live revision, sharing a bounded lookup across accounts.
+  phase('CHECKING_VERSION');
   const version = await currentWhatsAppVersion();
   if (session.stopped) return;
   if (!version.verified) await updateSession(session, { lastError: 'Could not check the current WhatsApp connection version. Trying the saved version; automatic retries remain active.' });
   if (!session.auth) {
+    phase('LOADING_AUTH');
     const auth = await socketAuthState(session.id);
     if (session.stopped) { auth.dispose(); return; }
     session.auth = auth;
   }
+  phase('SAVING_AUTH');
   await session.auth.saveCreds();
   if (session.stopped) return;
   // Contact restoration is independent of login. A new unregistered identity
   // needs a fresh QR and must never inherit an earlier account's contact cache.
   if (!session.contactsLoaded) {
     session.contactsLoaded = true;
-    if (session.auth.state.creds.registered) session.background = hydrateContacts(session).catch(() => {
+    if (hasLinkedIdentity(session)) session.background = hydrateContacts(session).catch(() => {
       console.error(JSON.stringify({ event: 'whatsapp_contact_restore_failed' }));
     });
   }
-  const socket = makeWASocket({
+  phase('OPENING_SOCKET');
+  const activeSocket = makeWASocket({
     auth: session.auth.state, logger, version: version.version, markOnlineOnConnect: false, syncFullHistory: false,
     connectTimeoutMs: 20000, defaultQueryTimeoutMs: 25000, keepAliveIntervalMs: 15000,
     getMessage: async key => {
@@ -231,16 +271,20 @@ async function open(session: Session) {
       if (message?.senderId === session.id) return { conversation: decrypt(message.encryptedBody) };
     },
   });
+  socket = activeSocket;
   session.socket = socket;
+  socket.ws?.on('CB:success', () => phase('AUTHENTICATED_INITIALIZING'));
   const armDeadline = () => {
     clearTimeout(session.deadline);
     session.deadline = setTimeout(() => {
       if (session.stopped || session.socket !== socket || session.connected) return;
+      console.error(JSON.stringify({ event: 'whatsapp_connection_timeout', senderId: session.id, phase: session.phase, elapsedMs: Date.now() - startedAt }));
       // The websocket can open while login/bootstrap stalls. The transport's
       // connectTimeout does not cover that state, so retire it and restore auth.
       session.socket = undefined;
-      socket.end(new Error('WhatsApp login timed out'));
-      void updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: 'WhatsApp is taking longer than expected. Reconnecting automatically; you can also log out and link again.' }).catch(() => fail(session));
+      activeSocket.end(new Error('WhatsApp login timed out'));
+      const approved = hasLinkedIdentity(session);
+      void updateSession(session, { status: session.pairing ? 'WAITING_LOGIN' : 'CONNECTING', qrCode: null, lastError: approved ? `WhatsApp approved the login, but secure connection setup is taking longer than expected (${session.phase}). Reconnecting automatically; you can also log out and link again.` : `WhatsApp is taking longer than expected (${session.phase}). Reconnecting automatically; you can also log out and link again.` }).catch(() => fail(session));
       session.retry = setTimeout(() => {
         if (!session.stopped) void open(session).catch(() => fail(session));
       }, 1000);
@@ -248,6 +292,7 @@ async function open(session: Session) {
     }, CONNECTION_TIMEOUT_MS);
     session.deadline.unref();
   };
+  refreshDeadline = armDeadline;
   armDeadline();
   const handle = (task: () => Promise<void>, background = false) => {
     const lane = background ? 'background' : 'events';
@@ -258,9 +303,13 @@ async function open(session: Session) {
       console.error(JSON.stringify({ event: 'whatsapp_background_sync_failed' }));
     });
   };
-  socket.ev.on('creds.update', creds => handle(async () => {
-    Object.assign(session.auth!.state.creds, creds); await session.auth!.saveCreds();
-  }));
+  socket.ev.on('creds.update', creds => {
+    if (session.stopped || session.socket !== socket) return;
+    // rc14 has already merged this event synchronously. Preserve that ordering:
+    // reapplying an old partial update after slow storage can rewind key IDs.
+    Object.assign(session.auth!.state.creds, creds);
+    handle(() => session.auth!.saveCreds());
+  });
   socket.ev.on('contacts.upsert', contacts => handle(() => saveContacts(session, contacts), true));
   socket.ev.on('contacts.update', contacts => handle(() => saveContacts(session, contacts), true));
   socket.ev.on('groups.upsert', groups => handle(() => saveGroups(session, groups), true));
@@ -279,22 +328,32 @@ async function open(session: Session) {
   }, true));
   socket.ev.on('messages.upsert', event => handle(() => reconcile(session, event.messages), true));
   socket.ev.on('connection.update', event => {
-    if (session.socket === socket && event.connection === 'close') session.connected = false;
-    if (!session.stopped && session.socket === socket && event.isNewLogin) armDeadline();
+    if (event.connection === 'close') {
+      closed = true;
+      if (session.socket === socket) session.connected = false;
+    }
+    // The SDK's async login callback can emit open after its transport closed.
+    // Fence that retired attempt even before the retry creates another socket.
+    if (event.connection === 'open' && closed) return;
+    if (!session.stopped && session.socket === socket && event.isNewLogin) { pairingApproved = true; session.pairing = true; phase('PAIRING_APPROVED'); armDeadline(); }
     handle(async () => {
-    if (event.qr) {
+    if (event.qr && !pairingApproved) {
+      phase('WAITING_QR');
       clearTimeout(session.deadline);
       const qrCode = await QRCode.toDataURL(event.qr, { width: 264, margin: 2 });
       if (session.stopped || session.socket !== socket) return;
       await updateSession(session, { status: 'WAITING_QR', qrCode, lastError: null });
     }
+    if (event.isNewLogin) await updateSession(session, { status: 'WAITING_LOGIN', qrCode: null, lastError: null });
     if (event.connection === 'open') {
+      phase('PERSISTING_CONNECTED');
       clearTimeout(session.deadline);
       await session.auth!.saveCreds();
-      if (session.stopped || session.socket !== socket) return;
+      if (session.stopped || session.socket !== socket || closed) return;
       const updated = await updateSession(session, { status: 'CONNECTED', qrCode: null, phone: phoneFromJid(socket.user?.id), lastConnectedAt: new Date(), lastError: null });
-      if (!updated.count || session.stopped || session.socket !== socket) return;
-      session.connected = true; session.attempts = 0;
+      if (!updated.count || session.stopped || session.socket !== socket || closed) return;
+      session.connected = true; session.attempts = 0; session.pairing = false;
+      phase('CONNECTED');
       // Releasing delivery retries must not wait for an older contact sync.
       void wakePendingSends(session).catch(() => console.error(JSON.stringify({ event: 'whatsapp_pending_sends_wake_failed' })));
       handle(() => saveContacts(session, []), true);
@@ -305,13 +364,14 @@ async function open(session: Session) {
       session.connected = false;
       const error = event.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const code = error?.output?.statusCode;
+      phase(code === DisconnectReason.restartRequired ? 'PAIRING_RESTART_REQUIRED' : 'RECONNECTING', code === undefined ? {} : { statusCode: code });
       if (code === 405) {
         if (versionCache?.version.join('.') === version.version.join('.')) versionCache.expiresAt = 0;
         console.error(JSON.stringify({ event: 'whatsapp_version_rejected', statusCode: 405 }));
       }
       const loggedOut = code === DisconnectReason.loggedOut;
       const terminal = loggedOut || code === DisconnectReason.forbidden || code === DisconnectReason.connectionReplaced ||
-        (!session.auth!.state.creds.registered && code === DisconnectReason.timedOut);
+        (!hasLinkedIdentity(session) && code === DisconnectReason.timedOut);
       if (terminal) {
         session.stopped = true; sessions.delete(session.id);
         const cleanup = (async () => {
@@ -327,7 +387,7 @@ async function open(session: Session) {
         try { await cleanup; } finally { if (disconnecting.get(session.id) === cleanup) disconnecting.delete(session.id); }
         return;
       }
-      await updateSession(session, { status: 'CONNECTING', qrCode: null, lastError: code === 405 ? 'WhatsApp rejected an outdated connection version (405). Checking the current version and reconnecting automatically.' : null });
+      await updateSession(session, { status: session.pairing ? 'WAITING_LOGIN' : 'CONNECTING', qrCode: null, lastError: code === 405 ? 'WhatsApp rejected an outdated connection version (405). Checking the current version and reconnecting automatically.' : null });
       clearTimeout(session.retry);
       const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(1000 * 2 ** Math.min(session.attempts++, 5), 30000);
       session.retry = setTimeout(() => {
@@ -359,7 +419,7 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     await disconnecting.get(this.sender.id);
     const existing = sessions.get(this.sender.id);
     if (existing && !existing.stopped) { await existing.opening; return; }
-    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, events: Promise.resolve(), background: Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false };
+    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, pairing: false, phase: 'STARTING', events: Promise.resolve(), background: Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false };
     sessions.set(this.sender.id, session);
     session.opening = (async () => {
       // A worker may hold an old sender snapshot while logout completes. Apply

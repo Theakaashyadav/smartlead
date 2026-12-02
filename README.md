@@ -161,6 +161,8 @@ The worker keeps the linked account connected independently of dashboard visits 
 
 The socket worker fetches WhatsApp's current web version instead of relying on the messaging library's bundled version, which WhatsApp can reject with status 405 before issuing a QR. The lookup is bounded and cached; a 405 forces a refresh, and lookup/rejection errors are shown on the connection screen. To check the actual network handshake without touching existing accounts, run `node scripts/diagnose-whatsapp-socket.mjs --latest-version`. After building, `node scripts/smoke-socket.mjs` exercises real QR generation, worker restart, full logout and fresh QR login through the standalone application using an isolated temporary SQLite database. Neither check links a WhatsApp account or sends messages, and neither prints QR contents or credentials.
 
+After scanning, the worker saves the SDK's first 812 encryption keys in one atomic encrypted MongoDB batch instead of making 812 sequential database requests. A bounded cache serves committed keys without repeated downloads. Existing linked identities and stored keys remain compatible. The screen shows **QR scanned. Finishing WhatsApp login…** until WhatsApp reports the connection ready and authentication is saved. Setup recovery measures time without meaningful progress, and server logs report safe phase names without logging credentials or QR contents.
+
 Google Sheets imports, recipient rotation, sending, delivery updates and feedback run without a local PC. New sheet connections use Apps Script. Socket WhatsApp login and sheet updates need no hosted browser. Existing public connections keep importing until their Apps Script is connected.
 
 ### Managed Hostinger Node.js deployment

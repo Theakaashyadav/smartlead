@@ -2,7 +2,7 @@ import { test, expect, type Page, type Route } from '@playwright/test';
 
 const qrCode='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQYQAAAAASUVORK5CYII=';
 
-function workspace(mode:'qr'|'browser'){
+function workspace(mode:'qr'|'browser'|'background'){
   return {user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,whatsappLoginMode:mode,account:{id:'web',status:'DISCONNECTED',phone:null as string|null,qrCode:null as string|null,lastError:null as string|null},sheets:[]};
 }
 
@@ -208,3 +208,26 @@ test('an unanswered connect command times out without sending another command an
     await expect(page.getByRole('button',{name:'Connect WhatsApp',exact:true})).toBeEnabled();
   }finally{releaseConnect();}
 });
+
+test('a confirmed socket QR scan shows login progress until the account is actually connected',async({page})=>{
+  const state=workspace('qr');state.account.status='WAITING_QR';state.account.qrCode=qrCode;
+  await openWhatsApp(page,state);const qr=page.getByRole('img',{name:/Scan this QR code/});await expect(qr).toBeVisible();
+  state.account.status='WAITING_LOGIN';state.account.qrCode=null;
+  await expect(page.getByText('QR scanned. Finishing WhatsApp login…',{exact:true})).toBeVisible({timeout:2500});
+  await expect(qr).toHaveCount(0);await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Finishing login',exact:true})).toBeDisabled();await expect(page.getByRole('button',{name:'Log out of WhatsApp',exact:true})).toBeEnabled();
+  state.account.status='CONNECTED';state.account.phone='+919876543210';
+  await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toBeVisible({timeout:2500});
+  await expect(page.getByText('+919876543210',{exact:true})).toBeVisible();await expect(page.getByText('QR scanned. Finishing WhatsApp login…',{exact:true})).toHaveCount(0);
+});
+
+for(const mode of ['background','browser'] as const){
+  test(`${mode} login waiting for a phone scan does not claim the QR was scanned`,async({page})=>{
+    const state=workspace(mode);state.account.status='WAITING_LOGIN';await openWhatsApp(page,state);
+    await expect(page.getByText('QR scanned. Finishing WhatsApp login…',{exact:true})).toHaveCount(0);
+    await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toHaveCount(0);
+    if(mode==='background')await expect(page.getByText('Connecting to WhatsApp…',{exact:true})).toBeVisible();
+    else await expect(page.getByText('WhatsApp Web is open. Scan the QR code shown in that window.',{exact:true})).toBeVisible();
+    await expect(page.getByRole('button',{name:'Log out of WhatsApp',exact:true})).toBeEnabled();
+  });
+}
