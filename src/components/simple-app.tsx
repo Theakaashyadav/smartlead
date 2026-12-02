@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, FileSpreadsheet, FlaskConical, LogOut, MessageCircle, Pause, Play, Plus, RefreshCw, Search, Trash2, Users, X } from 'lucide-react';
 import { api, Button, Field, Modal, Select } from './ui';
 import { isWhatsAppGroup, type WhatsAppContact } from '@/lib/simple-shared';
@@ -14,16 +14,17 @@ import { ConnectionArt } from './connection-art';
 import { TestLeadFlow } from './test-lead-flow';
 import { FeedbackLinkToggle } from './feedback-link-toggle';
 import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
+import { useWhatsAppConnection, type WhatsAppAccount } from './use-whatsapp-connection';
 
 type SheetSummary={id:string;name:string;project?:string;sendFeedbackLink?:boolean;worksheetName:string;googleAuthorized?:boolean;appsScriptConnected?:boolean;lastSyncAt:string|null;lastSyncError:string|null;pollInterval?:number;leadCount:number;enabled:boolean;executiveNotificationPhone?:string|null;notificationPhone?:string|null;recipients:Array<WhatsAppContact&{leadCount?:number}>;delivery?:{submitted:number;queued:number;failed:number;error:string|null};sentNotificationError?:string|null;writeback?:{pending:number;failed:number;error:string|null}};
-type Account={id:string;phone:string|null;status:string;qrCode:string|null;lastError:string|null};
+type Account=WhatsAppAccount;
 type State={user:{name:string;email:string|null;phone?:string|null;pinEnabled?:boolean;twoFactor?:boolean};organization:{id:string;name:string};account:Account|null;sheets:SheetSummary[];workerRunning:boolean;workerMessage?:string|null;whatsappLoginMode?:'background'|'browser'|'qr';feedbackError?:string|null;publicSheetWritebackAvailable?:boolean};
 const message=(e:unknown)=>e instanceof Error?e.message:'Please try again.';
 
 export function SimpleApp(){
   const pathname=usePathname();const router=useRouter();
-  const [state,setState]=useState<State|null>(null);const [error,setError]=useState('');const [busy,setBusy]=useState(false);
-  const [whatsappBusy,setWhatsappBusy]=useState(false);const [disconnecting,setDisconnecting]=useState(false);const whatsappRequest=useRef<AbortController|null>(null);
+  const [workspace,setState]=useState<State|null>(null);const [error,setError]=useState('');const [busy,setBusy]=useState(false);
+  const whatsapp=useWhatsAppConnection(workspace,setError);const state=workspace?{...workspace,...whatsapp.connection}:null;
   const [connectOpen,setConnectOpen]=useState(false);const [recipientSheet,setRecipientSheet]=useState<string|null>(null);
   const [scriptSheet,setScriptSheet]=useState<SheetSummary|null>(null);const [connectionNotice,setConnectionNotice]=useState('');
   const [loginSettings,setLoginSettings]=useState(false);
@@ -34,17 +35,8 @@ export function SimpleApp(){
   const closeDelete=useCallback(()=>setDeletingSheet(null),[]);
   const closeConnect=useCallback(()=>{setConnectOpen(false);setScriptSheet(null);},[]);const closeRecipients=useCallback(()=>setRecipientSheet(null),[]);
   const reload=useCallback(async()=>{const result=await api<State>('simple/state');setState(result);return result;},[]);
-  useEffect(()=>{let active=true;const refresh=()=>api<State>('simple/state').then(s=>{if(active)setState(s);}).catch(e=>{if(active)setError(message(e));});refresh();const timer=setInterval(refresh,5000);return()=>{active=false;clearInterval(timer);};},[]);
-  useEffect(()=>()=>whatsappRequest.current?.abort(),[]);
+  useEffect(()=>{let active=true;let timer:ReturnType<typeof setTimeout>|undefined;const request=new AbortController();const refresh=async()=>{try{const result=await api<State>('simple/state','GET',undefined,request.signal);if(active)setState(result);}catch(e){if(active)setError(message(e));}if(active&&pathname!=='/whatsapp')timer=setTimeout(refresh,5000);};void refresh();return()=>{active=false;request.abort();clearTimeout(timer);};},[pathname]);
   async function action(path:string,method='POST',body?:unknown){setBusy(true);setError('');try{const result=await api<{writeback?:{error?:string|null}}>(`simple/${path}`,method,body);await reload();if(result.writeback?.error)setError(result.writeback.error);}catch(e){setError(message(e));}finally{setBusy(false);}}
-  async function connectWhatsApp(){
-    const request=new AbortController();whatsappRequest.current?.abort();whatsappRequest.current=request;setWhatsappBusy(true);setError('');
-    try{await api('simple/whatsapp/connect','POST',undefined,request.signal);const result=await api<State>('simple/state','GET',undefined,request.signal);if(!request.signal.aborted)setState(result);}catch(e){if(!request.signal.aborted)setError(message(e));}finally{if(whatsappRequest.current===request){whatsappRequest.current=null;setWhatsappBusy(false);}}
-  }
-  async function disconnectWhatsApp(){
-    whatsappRequest.current?.abort();whatsappRequest.current=null;setWhatsappBusy(false);setDisconnecting(true);setError('');
-    try{await api('simple/whatsapp/disconnect','POST');await reload();}catch(e){setError(message(e));}finally{setDisconnecting(false);}
-  }
   function connectScript(sheet:SheetSummary){setScriptSheet(sheet);setConnectOpen(true);}
   function updateFeedbackLink(id:string,sendFeedbackLink:boolean){setState(current=>current?{...current,sheets:current.sheets.map(sheet=>sheet.id===id?{...sheet,sendFeedbackLink}:sheet)}:current);}
   const account=state?.account;const connected=account?.status==='CONNECTED';
@@ -69,7 +61,7 @@ export function SimpleApp(){
           {!state.sheets.length?<div className="simple-empty"><FileSpreadsheet size={42}/><h2>Connect your first sheet</h2><p>Paste a Google Sheets link. You can add more sheets whenever you need.</p><Button variant="primary" onClick={()=>setConnectOpen(true)}><Plus size={16}/>Connect sheet</Button></div>:<SheetCards sheets={state.sheets} connected={connected} busy={busy} onRecipients={setRecipientSheet} onScript={connectScript} onToggle={sheet=>action(`sheets/${sheet.id}/pause`,'PUT',{enabled:!sheet.enabled})} onDelete={setDeletingSheet} onWriteback={sheet=>action(`sheets/${sheet.id}/writeback`)} onProject={setProjectSheet} onFeedbackSaved={updateFeedbackLink}/>}
         </>}
         {section==='whatsapp'&&<><div className="simple-page-heading"><div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>Your WhatsApp</h1><p>One account for all your connected sheets.</p></div></div><section className="simple-whatsapp-panel">
-          {state.whatsappLoginMode==='background'||state.whatsappLoginMode==='qr'?<WhatsAppBackgroundLogin account={account} busy={whatsappBusy} disconnecting={disconnecting} workerRunning={state.workerRunning} onConnect={connectWhatsApp} onDisconnect={disconnectWhatsApp}/>:<WhatsAppBrowserLogin account={account} busy={whatsappBusy} disconnecting={disconnecting} workerRunning={state.workerRunning} onConnect={connectWhatsApp} onDisconnect={disconnectWhatsApp}/>}
+          {state.whatsappLoginMode==='background'||state.whatsappLoginMode==='qr'?<WhatsAppBackgroundLogin account={account} busy={whatsapp.busy} disconnecting={whatsapp.disconnecting} workerRunning={state.workerRunning} onConnect={whatsapp.connect} onDisconnect={whatsapp.disconnect}/>:<WhatsAppBrowserLogin account={account} busy={whatsapp.busy} disconnecting={whatsapp.disconnecting} workerRunning={state.workerRunning} onConnect={whatsapp.connect} onDisconnect={whatsapp.disconnect}/>}
         </section></>}
         {!state.workerRunning&&(section==='whatsapp'||state.sheets.some(s=>s.enabled)||account&&account.status!=='DISCONNECTED')&&<p role="status" className="simple-worker-note">{state.workerMessage||'WhatsApp connection service is offline. Please try again after it restarts.'}</p>}
       </>}

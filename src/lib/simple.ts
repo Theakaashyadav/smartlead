@@ -6,7 +6,7 @@ import { inspectSpreadsheet, sheetProvider, verifyGoogleSheetEditor, type SheetP
 import { attachAuthorizedSheet, googleOAuthConfiguration, startGoogleAuthorization } from './google-oauth';
 import { requiredWhatsappDestinationSchema, projectNameSchema, whatsappDestinationSchema } from './validation';
 import { SIMPLE_OUTPUT_COLUMNS, SIMPLE_TEMPLATE, spreadsheetIdentity } from './simple-shared';
-import type { User } from '@/generated/mongo';
+import type { Sender, User } from '@/generated/mongo';
 import { backgroundWhatsApp, nativeWhatsAppLogin } from './whatsapp-native';
 import { feedbackBaseURL } from './feedback-url';
 import { LEGACY_ORGANIZATION } from './organizations';
@@ -15,8 +15,20 @@ import { SIMPLE_POLL_SECONDS, sheetPollSeconds } from './automation-policy';
 import { invalidateTemporarySource, temporaryLeadStorage } from './temporary-leads';
 import { checkAppsScriptSetup, connectAppsScriptSheet, startAppsScriptSetup } from './apps-script';
 import { createTestLeadFlow, getTestLeadFlow } from './test-lead-flow';
+import { wakeWhatsAppWorker } from './whatsapp-worker-wake';
 
 export const simpleSender=(organizationId:string)=>db.sender.findFirst({where:{organizationId,provider:'WEB'},orderBy:{createdAt:'asc'}});
+function whatsappState(account:Pick<Sender,'id'|'phone'|'status'|'qrCode'|'lastError'>|null,heartbeat:unknown){
+  const workerRunning=workerHeartbeatFresh(heartbeat);
+  return {account:account?{id:account.id,phone:account.phone,status:account.status,qrCode:nativeWhatsAppLogin()&&!backgroundWhatsApp()?null:account.qrCode,lastError:account.lastError}:null,workerRunning,workerMessage:workerRunning?null:workerOfflineMessage(),whatsappLoginMode:backgroundWhatsApp()?'background':nativeWhatsAppLogin()?'browser':'qr'};
+}
+async function currentWhatsAppState(organizationId:string){
+  const [account,worker]=await Promise.all([
+    db.sender.findFirst({where:{organizationId,provider:'WEB'},orderBy:{createdAt:'asc'},select:{id:true,phone:true,status:true,qrCode:true,lastError:true}}),
+    db.setting.findUnique({where:{key:'simple:worker'},select:{value:true}}),
+  ]);
+  return whatsappState(account,worker?.value);
+}
 const sheetWhere={connectionType:{startsWith:'SIMPLE_'}};
 const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000).default(1)});
 async function sheetById(id:string,organizationId:string) {
@@ -28,6 +40,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   const organizationId=user.organizationId;
   const route=path.join('/');
   const input=async()=>{if(Number(request.headers.get('content-length')||0)>100000)throw new AppError(413,'Request is too large');return request.json();};
+  if(route==='whatsapp/status'&&method==='GET')return currentWhatsAppState(organizationId);
   if(route==='test-flow'&&method==='POST')return createTestLeadFlow(organizationId,await input());
   if(path.length===2&&path[0]==='test-flow'&&method==='GET')return getTestLeadFlow(organizationId,path[1]);
   if(route==='state'&&method==='GET'){
@@ -47,8 +60,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
       return {id:s.id,name:s.name,project:s.project,sendFeedbackLink:s.sendFeedbackLink!==false,worksheetName:s.worksheetName,googleAuthorized:!['SIMPLE_PUBLIC','SIMPLE_APPS_SCRIPT'].includes(s.connectionType)&&!!s.credentialId,appsScriptConnected:s.connectionType==='SIMPLE_APPS_SCRIPT'&&!!s.credentialId,lastSyncAt:s.lastSyncAt,lastSyncError:s.lastSyncError,pollInterval:sheetPollSeconds(s),leadCount:sourceSummary?.total??s._count.leads,enabled:s.rule?.enabled||false,executiveNotificationPhone:s.rule?.executiveNotificationPhone||null,notificationPhone:s.rule?.notificationPhone||null,recipients:s.rule?.recipients.map(r=>({...r.employee,leadCount:s.rule?.mode==='BATCH'?Math.max(1,r.weight):1}))||[],delivery:{submitted:sourceSummary?.sent??total(['SUBMITTED','SENT','DELIVERED','READ']),queued:total(['QUEUED','PROCESSING']),failed:total(['FAILED']),error:failure?.failureReason||null},sentNotificationError:notificationFailure?.notificationFailureReason||null,writeback:{pending,failed,error:failed?writebackError?.details||'Sheet updates are waiting to retry.':null}};
     }));
     let feedbackError:string|null=null;if(sheets.some(sheet=>sheet.sendFeedbackLink!==false))try{await feedbackBaseURL(db,true);}catch(error){if(error instanceof AppError)feedbackError=error.message;else throw error;}
-    const workerRunning=workerHeartbeatFresh(worker?.value);
-    return {user:safeUser(user),organization,feedbackError,publicSheetWritebackAvailable:true,sheetOutputColumns:Object.values(SIMPLE_OUTPUT_COLUMNS),whatsappLoginMode:backgroundWhatsApp()?'background':nativeWhatsAppLogin()?'browser':'qr',account:account?{id:account.id,phone:account.phone,status:account.status,qrCode:nativeWhatsAppLogin()&&!backgroundWhatsApp()?null:account.qrCode,lastError:account.lastError}:null,sheets:summaries,workerRunning,workerMessage:workerRunning?null:workerOfflineMessage()};
+    return {user:safeUser(user),organization,feedbackError,publicSheetWritebackAvailable:true,sheetOutputColumns:Object.values(SIMPLE_OUTPUT_COLUMNS),...whatsappState(account,worker?.value),sheets:summaries};
   }
   if(route==='google'&&method==='GET'){
     const credentials=await db.googleCredential.findMany({where:{organizationId},select:{id:true,label:true,type:true},orderBy:{createdAt:'desc'}});
@@ -69,7 +81,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
     await requireWhatsAppWorker();
     const id=`smartlead-web-${organizationId}`;
     const account=await simpleSender(organizationId);
-    return transaction(async tx=>{
+    const result=await transaction(async tx=>{
       const sender=account?await tx.sender.findUniqueOrThrow({where:{id:account.id}}):await tx.sender.upsert({where:{id},create:{id,organizationId,name:'My WhatsApp',provider:'WEB'},update:{}});
       await assertWhatsAppLoginAvailable(tx,sender.id);
       if(!nativeWhatsAppLogin()&&sender.status==='CONNECTED')return {connecting:false};
@@ -78,12 +90,14 @@ export async function simpleAction(path:string[],method:string,request:Request,u
       await enqueue(tx,'CONNECT',sender.id,`simple:connect:${sender.id}:${opaqueToken()}`);
       return {connecting:true};
     });
+    wakeWhatsAppWorker();
+    return {...result,...await currentWhatsAppState(organizationId)};
   }
   if(route==='whatsapp/disconnect'&&method==='POST'){
     // Reserve the same identity as connect, including when its first request
     // has not created the account yet. Logout can then cancel that attempt.
     const account=await simpleSender(organizationId)||await db.sender.upsert({where:{id:`smartlead-web-${organizationId}`},create:{id:`smartlead-web-${organizationId}`,organizationId,name:'My WhatsApp',provider:'WEB'},update:{}});
-    await requestWhatsAppDisconnect(account.id);return {disconnecting:true};
+    await requestWhatsAppDisconnect(account.id);return {disconnecting:true,...await currentWhatsAppState(organizationId)};
   }
   if(route==='contacts'&&method==='GET'){
     const account=await simpleSender(organizationId);if(account?.status!=='CONNECTED')return {contacts:[],updatedAt:null};

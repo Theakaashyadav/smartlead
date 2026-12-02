@@ -10,7 +10,7 @@ const contacts=[
 async function workspace(page:Page){
   const sheet={id:'group-sheet',name:'Group leads',worksheetName:'Leads',enabled:false,leadCount:0,recipients:[] as {name:string;phone:string;leadCount?:number}[],executiveNotificationPhone:null as string|null,notificationPhone:null as string|null,lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'group-ui',name:'Group workspace'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts}}}));
   await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
   await page.goto('/login');await page.getByRole('button',{name:'Log in',exact:true}).click();await expect(page).toHaveURL(/dashboard/,{timeout:30000});

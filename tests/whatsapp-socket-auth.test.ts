@@ -1,9 +1,10 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '@/lib/db';
 import { clearSocketAuth, socketAuthState } from '@/lib/whatsapp-socket-auth';
 
 beforeEach(()=>db.setting.deleteMany({where:{key:{startsWith:'whatsapp-socket-auth:'}}}));
 afterAll(()=>db.$disconnect());
+afterEach(()=>vi.restoreAllMocks());
 
 describe('encrypted browserless WhatsApp authentication',()=>{
   it('restores credentials and binary Signal keys from the database without plaintext secrets',async()=>{
@@ -37,6 +38,19 @@ describe('encrypted browserless WhatsApp authentication',()=>{
     const queued=auth.state.keys.set({session:{old:Buffer.from('old-session')}});
     auth.dispose();await queued;await auth.flush();await clearSocketAuth('one');
     await auth.saveCreds();await auth.state.keys.set({session:{late:Buffer.from('late-session')}});
+    expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:one:'}}})).toBe(0);
+  });
+  it('clears an already running write from a disposed auth store before logout resolves',async()=>{
+    const auth=await socketAuthState('one');await auth.saveCreds();
+    const upsert=db.setting.upsert.bind(db.setting);let release!:()=>void;
+    const blocked=new Promise<void>(resolve=>{release=resolve;});let writing=false;
+    vi.spyOn(db.setting,'upsert').mockImplementation((input:any)=>{
+      if(input.where.key.startsWith('whatsapp-socket-auth:one:')){writing=true;return blocked.then(()=>upsert(input)) as ReturnType<typeof db.setting.upsert>;}
+      return upsert(input);
+    });
+    const pending=auth.state.keys.set({session:{running:Buffer.from('running-session')}});
+    await vi.waitFor(()=>expect(writing).toBe(true));auth.dispose();
+    const clear=clearSocketAuth('one');release();await Promise.all([pending,clear]);
     expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:one:'}}})).toBe(0);
   });
 });

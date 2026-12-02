@@ -2,7 +2,7 @@ import { db, databaseTransaction } from './db';
 import { queueDeliveryWriteback } from './delivery';
 import { AppError, decrypt } from './security';
 import { isDemo } from './config';
-import type { Sender } from '@/generated/mongo';
+import type { Prisma, Sender } from '@/generated/mongo';
 import { existsSync } from 'node:fs';
 import { EncryptedAuthStore } from './whatsapp-archives';
 import QRCode from 'qrcode';
@@ -13,11 +13,12 @@ import { installWhatsAppCompatibility } from './whatsapp-compat';
 import { socketWhatsApp } from './whatsapp-mode';
 import { SocketWhatsAppProvider } from './whatsapp-socket';
 import { assertMessageSubmission } from './message-submission';
+import { clearWhatsAppLoginData } from './whatsapp-login-data';
 
 export class UncertainDelivery extends Error {}
 export interface SendInput {to:string;body:string;template?:string|null;language?:string;parameters:string[];messageId?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'}
 export interface WhatsAppProvider {
-  connect(options?:{interactive?:boolean}):Promise<void>;
+  connect(options?:{interactive?:boolean;requireActive?:boolean}):Promise<void>;
   disconnect():Promise<void>;
   getConnectionStatus():Promise<string>;
   getQRCode():Promise<string|null>;
@@ -80,27 +81,93 @@ export class MetaWhatsAppProvider implements WhatsAppProvider {
 
 type WClient=import('whatsapp-web.js').Client;
 const clients=new Map<string,WClient>();
+const contactWrites=new Map<string,Set<Promise<unknown>>>();
+type WebSession={stopped:boolean;client?:WClient;opening?:Promise<void>};
+const webSessions=new Map<string,WebSession>();
+const webLogouts=new Map<string,Promise<void>>();
+const webStorageWrites=new Map<string,Set<Promise<unknown>>>();
+async function webStorageWork<T>(id:string,work:()=>Promise<T>){
+  const pending=Promise.resolve().then(work),writes=webStorageWrites.get(id)||new Set<Promise<unknown>>();
+  webStorageWrites.set(id,writes);writes.add(pending);
+  try{return await pending;}finally{writes.delete(pending);if(!writes.size&&webStorageWrites.get(id)===writes)webStorageWrites.delete(id);}
+}
 export function registerWebClient(id:string,client:WClient|null){if(client)clients.set(id,client);else clients.delete(id);}
+export async function waitForWebContactWrites(id:string){
+  await Promise.allSettled([...(contactWrites.get(id)||[])]);
+}
+async function saveWebContacts(id:string,client:WClient,value:Record<string,unknown>){
+  if(clients.get(id)!==client)return;
+  const key=`whatsapp-contacts:${id}`;
+  const write=Promise.resolve(db.setting.upsert({where:{key},create:{key,value:value as Prisma.InputJsonValue},update:{value:value as Prisma.InputJsonValue}}));
+  const writes=contactWrites.get(id)||new Set<Promise<unknown>>();contactWrites.set(id,writes);writes.add(write);
+  try{await write;}finally{writes.delete(write);if(!writes.size&&contactWrites.get(id)===writes)contactWrites.delete(id);}
+}
 export class WebWhatsAppProvider implements WhatsAppProvider {
   constructor(private sender:Sender){}
-  async connect(){
+  async connect({requireActive=false}:{interactive?:boolean;requireActive?:boolean}={}){
+    await webLogouts.get(this.sender.id);
     if(clients.has(this.sender.id))return;
+    const existing=webSessions.get(this.sender.id);if(existing&&!existing.stopped)return;
+    const session:WebSession={stopped:false};webSessions.set(this.sender.id,session);
     const mod=await import('whatsapp-web.js');
+    if(session.stopped)return;
     const {Client,RemoteAuth}=mod.default||mod;
     const browser=[process.env.CHROME_PATH,...(process.platform==='win32'?['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Google/Chrome/Application/chrome.exe']:[])].find(p=>p&&existsSync(p));
-    const client=new Client({userAgent:false as unknown as string,webVersionCache:{type:'none'},authStrategy:new RemoteAuth({clientId:this.sender.id,dataPath:process.env.WHATSAPP_SESSION_DIR||'data/sessions',store:new EncryptedAuthStore(),backupSyncIntervalMs:60000}),puppeteer:{headless:true,executablePath:browser,args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
+    const store=new EncryptedAuthStore(),save=store.save.bind(store),extract=store.extract.bind(store);
+    store.save=options=>session.stopped?Promise.resolve():webStorageWork(this.sender.id,()=>session.stopped?Promise.resolve():save(options));
+    store.extract=options=>webStorageWork(this.sender.id,()=>{if(session.stopped)throw new Error('WhatsApp login cancelled');return extract(options);});
+    const auth=new RemoteAuth({clientId:this.sender.id,dataPath:process.env.WHATSAPP_SESSION_DIR||'data/sessions',store,backupSyncIntervalMs:60000});
+    const unlink=auth.logout.bind(auth),disconnect=auth.disconnect.bind(auth);
+    auth.logout=()=>session.stopped?Promise.resolve():webStorageWork(this.sender.id,()=>session.stopped?Promise.resolve():unlink());
+    auth.disconnect=()=>session.stopped?Promise.resolve():webStorageWork(this.sender.id,()=>session.stopped?Promise.resolve():disconnect());
+    const prepare=auth.beforeBrowserInitialized.bind(auth),ready=auth.afterAuthReady.bind(auth);
+    auth.beforeBrowserInitialized=async()=>{if(session.stopped)throw new Error('WhatsApp login cancelled');await prepare();if(session.stopped)throw new Error('WhatsApp login cancelled');};
+    auth.afterAuthReady=async()=>{if(session.stopped)return;try{await ready();}finally{if(session.stopped)await auth.destroy();}};
+    // Track compression as well as uploads; neither may recreate a deleted
+    // profile archive after an explicit logout.
+    const remote=auth as typeof auth&{storeRemoteSession(options?:{emit?:boolean}):Promise<void>};
+    const backup=remote.storeRemoteSession.bind(remote);
+    remote.storeRemoteSession=options=>session.stopped?Promise.resolve():webStorageWork(this.sender.id,()=>session.stopped?Promise.resolve():backup(options));
+    const client=new Client({userAgent:false as unknown as string,webVersionCache:{type:'none'},authStrategy:auth,puppeteer:{headless:true,executablePath:browser,args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
+    session.client=client;
     clients.set(this.sender.id,client);
-    const update=(data:Record<string,unknown>)=>db.sender.update({where:{id:this.sender.id},data}).catch(()=>{});
+    const update=(data:Record<string,unknown>)=>session.stopped||clients.get(this.sender.id)!==client?Promise.resolve():db.sender.updateMany({where:{id:this.sender.id,status:{notIn:['DISCONNECTING','DISCONNECTED']}},data}).then(()=>{}).catch(()=>{});
     client.on('qr',async qr=>{await update({status:'WAITING_QR',qrCode:await QRCode.toDataURL(qr),lastError:null});});
-    client.on('ready',async()=>{await update({status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null});await this.reconcileMessages().catch(()=>{});await this.refreshContacts().catch(()=>{});});
-    client.on('auth_failure',async()=>{clients.delete(this.sender.id);await update({status:'AUTH_REQUIRED',qrCode:null,lastError:'Authentication failed. Reconnect and scan a new QR code.'});});
-    client.on('disconnected',async()=>{clients.delete(this.sender.id);await update({status:'DISCONNECTED',qrCode:null});});
+    client.on('ready',async()=>{await update({status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null});if(session.stopped)return;await this.reconcileMessages().catch(()=>{});if(!session.stopped)await this.refreshContacts().catch(()=>{});});
+    client.on('auth_failure',async()=>{await update({status:'AUTH_REQUIRED',qrCode:null,lastError:'Authentication failed. Reconnect and scan a new QR code.'});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);});
+    client.on('disconnected',async()=>{await update({status:'DISCONNECTED',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);});
     // Unofficial acknowledgments are intentionally not translated into confirmed delivery/read events.
     client.on('message_ack',()=>{});
-    await update({status:'CONNECTING',qrCode:null});
-    client.initialize().catch(async error=>{clients.delete(this.sender.id);await client.destroy().catch(()=>{});console.error(JSON.stringify({event:'whatsapp_initialize_failed',message:error instanceof Error?error.message.slice(0,1500):'Unknown browser error'}));await update({status:'ERROR',lastError:'Could not connect to WhatsApp. Please try again.',qrCode:null});});
+    const started=await db.sender.updateMany({where:{id:this.sender.id,status:requireActive?{in:['CONNECTED','CONNECTING','WAITING_QR','WAITING_LOGIN','ERROR']}:{not:'DISCONNECTING'}},data:{status:'CONNECTING',qrCode:null}});
+    if(!started.count||session.stopped){session.stopped=true;await client.destroy();return;}
+    session.opening=client.initialize();
+    void session.opening.catch(async()=>{if(session.stopped)return;await update({status:'ERROR',lastError:'Could not connect to WhatsApp. Please try again.',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);await client.destroy().catch(()=>{});});
   }
-  async disconnect(){const c=clients.get(this.sender.id);if(c){await c.logout().catch(()=>{});await c.destroy().catch(()=>{});clients.delete(this.sender.id);}await new EncryptedAuthStore().delete({session:`RemoteAuth-${this.sender.id}`});await db.sender.update({where:{id:this.sender.id},data:{status:'DISCONNECTED',qrCode:null}});}
+  async disconnect(){
+    const pending=webLogouts.get(this.sender.id);if(pending)return pending;
+    const session=webSessions.get(this.sender.id);if(session)session.stopped=true;
+    const client=clients.get(this.sender.id)||session?.client;clients.delete(this.sender.id);client?.removeAllListeners();
+    const work=(async()=>{
+      if(client){
+        // The unlink network request is best effort. Local profile removal is
+        // controlled here so a late SDK logout cannot delete a new login.
+        void client.pupPage?.evaluate(()=>{
+          const app=window as unknown as {require:(name:string)=>{Socket:{logout:()=>Promise<void>}}};
+          return app.require('WAWebSocketModel').Socket.logout();
+        }).catch(()=>{});
+        await client.destroy();
+      }
+      await session?.opening?.catch(()=>{});
+      if(client)await client.destroy();
+      await Promise.allSettled([...(webStorageWrites.get(this.sender.id)||[])]);
+      await waitForWebContactWrites(this.sender.id);
+      await clearWhatsAppLoginData(this.sender.id);
+      await db.sender.update({where:{id:this.sender.id},data:{status:'DISCONNECTED'}});
+      if(webSessions.get(this.sender.id)===session)webSessions.delete(this.sender.id);
+    })();
+    webLogouts.set(this.sender.id,work);
+    try{await work;}finally{if(webLogouts.get(this.sender.id)===work)webLogouts.delete(this.sender.id);}
+  }
   async getConnectionStatus(){const c=clients.get(this.sender.id);if(!c)return 'DISCONNECTED';return (await c.getState())==='CONNECTED'?'CONNECTED':'CONNECTING';}
   async getQRCode(){return (await db.sender.findUniqueOrThrow({where:{id:this.sender.id}})).qrCode;}
   async refreshContacts(){
@@ -131,11 +198,12 @@ export class WebWhatsAppProvider implements WhatsAppProvider {
         people.set(number.data,mergeWhatsAppContact(people.get(number.data),number.data,record.savedName,record.name));
       }
       const value={contacts:[...people.values()].sort((a,b)=>a.name.localeCompare(b.name)),updatedAt:new Date().toISOString(),error:null};
-      await db.setting.upsert({where:{key:`whatsapp-contacts:${this.sender.id}`},create:{key:`whatsapp-contacts:${this.sender.id}`,value},update:{value}});
+      await saveWebContacts(this.sender.id,client,value);
       return value.contacts;
     }catch(error){
+      if(clients.get(this.sender.id)!==client)return [];
       const key=`whatsapp-contacts:${this.sender.id}`;const previous=await db.setting.findUnique({where:{key}});const value={...((previous?.value||{contacts:[],updatedAt:null}) as object),error:'Could not load contacts and groups. Refresh or add a phone number.'};
-      await db.setting.upsert({where:{key},create:{key,value},update:{value}});throw error;
+      await saveWebContacts(this.sender.id,client,value);throw error;
     }
   }
   async sendMessage(input:SendInput){

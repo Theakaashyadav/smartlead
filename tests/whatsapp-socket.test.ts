@@ -212,7 +212,7 @@ describe('WhatsApp QR login without Chromium',()=>{
     const f=await linked();const remove=db.setting.deleteMany.bind(db.setting);
     let release!:()=>void;const blocked=new Promise<void>(resolve=>{release=resolve;});let clearing=false;
     vi.spyOn(db.setting,'deleteMany').mockImplementation((input:any)=>{
-      if(input.where?.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
+      if(input.where?.OR?.some((where:any)=>where.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`)){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
       return remove(input);
     });
     f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});
@@ -228,7 +228,7 @@ describe('WhatsApp QR login without Chromium',()=>{
     const f=await linked();const remove=db.setting.deleteMany.bind(db.setting);
     let release!:()=>void;const blocked=new Promise<void>(resolve=>{release=resolve;});let clearing=false;
     vi.spyOn(db.setting,'deleteMany').mockImplementation((input:any)=>{
-      if(input.where?.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
+      if(input.where?.OR?.some((where:any)=>where.key?.startsWith===`whatsapp-socket-auth:${f.sender.id}:`)){clearing=true;return blocked.then(()=>remove(input)) as ReturnType<typeof db.setting.deleteMany>;}
       return remove(input);
     });
     f.socket.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});
@@ -251,6 +251,66 @@ describe('WhatsApp QR login without Chromium',()=>{
     await f.provider.disconnect();expect(f.socket.logout).toHaveBeenCalledOnce();
     expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}}})).toBe(0);
     expect(await db.setting.count({where:{key:{startsWith:'whatsapp-socket-auth:another-account:'}}})).toBe(1);
+  });
+  it('erases the selected account phone, login, contacts and memory while preserving another account',async()=>{
+    const f=await linked(),other=await linked();
+    f.socket.ev.emit('contacts.upsert',[{id:'919876543211@s.whatsapp.net',name:'Private contact'}]);
+    f.socket.ev.emit('groups.upsert',[{id:'120363000001@g.us',subject:'Private group'}]);
+    other.socket.ev.emit('contacts.upsert',[{id:'919876543212@s.whatsapp.net',name:'Other contact'}]);
+    await vi.waitFor(async()=>expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${f.sender.id}`}})).value).toMatchObject({contacts:expect.arrayContaining([{phone:'120363000001@g.us',name:'Private group',kind:'group'}])}));
+    await vi.waitFor(async()=>expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${other.sender.id}`}})).value).toMatchObject({contacts:expect.arrayContaining([expect.objectContaining({name:'Other contact'})])}));
+    const before=await db.sender.findUniqueOrThrow({where:{id:other.sender.id}});
+    const sent=await f.provider.sendMessage({to:'+919876543211',body:'Temporary private message',parameters:[]});
+    const messageId=sent.id.slice(`socket:${f.sender.id}:`.length);
+    expect(await f.socket.options.getMessage({id:messageId})).toEqual({conversation:'Temporary private message'});
+    await f.provider.disconnect();
+    expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'DISCONNECTED',phone:null,lastConnectedAt:null,qrCode:null,lastError:null,encryptedCredentials:null});
+    expect(await db.setting.count({where:{OR:[{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}},{key:`whatsapp-contacts:${f.sender.id}`}]}})).toBe(0);
+    expect(await f.socket.options.getMessage({id:messageId})).toBeUndefined();
+    expect(await db.sender.findUniqueOrThrow({where:{id:other.sender.id}})).toEqual(before);
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${other.sender.id}:`}}})).toBeGreaterThan(0);
+    expect(await db.setting.findUnique({where:{key:`whatsapp-contacts:${other.sender.id}`}})).not.toBeNull();
+  });
+  it('removes a contact-cache write already in flight before logout finishes',async()=>{
+    const f=await linked();await f.provider.refreshContacts();
+    const upsert=db.setting.upsert.bind(db.setting);let release!:()=>void;
+    const blocked=new Promise<void>(resolve=>{release=resolve;});let writing=false;
+    vi.spyOn(db.setting,'upsert').mockImplementation((input:any)=>{
+      if(input.where.key===`whatsapp-contacts:${f.sender.id}`){writing=true;return blocked.then(()=>upsert(input)) as ReturnType<typeof db.setting.upsert>;}
+      return upsert(input);
+    });
+    f.socket.ev.emit('contacts.upsert',[{id:'919876543211@s.whatsapp.net',name:'Pending write'}]);
+    await vi.waitFor(()=>expect(writing).toBe(true));
+    const deletion=vi.spyOn(db.setting,'deleteMany');
+    const disconnect=f.provider.disconnect();
+    await f.socket.options.auth.keys.set({});
+    expect(deletion).not.toHaveBeenCalled();
+    release();await disconnect;
+    expect(await db.setting.findUnique({where:{key:`whatsapp-contacts:${f.sender.id}`}})).toBeNull();
+    f.socket.ev.emit('contacts.upsert',[{id:'919876543212@s.whatsapp.net',name:'Late old contact'}]);
+    await f.socket.options.auth.keys.set({session:{late:Buffer.from('old-key')}});
+    expect(await db.setting.count({where:{OR:[{key:{startsWith:`whatsapp-socket-auth:${f.sender.id}:`}},{key:`whatsapp-contacts:${f.sender.id}`}]}})).toBe(0);
+    await f.provider.connect();const fresh=mocks.instances.at(-1);
+    expect(fresh.options.auth.creds.registered).toBe(false);
+    fresh.ev.emit('connection.update',{qr:'new-private-qr'});
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'WAITING_QR',phone:null,qrCode:expect.stringMatching(/^data:image\/png;base64,/)}));
+  });
+  it('shows a fresh QR without waiting for an older contact-cache read',async()=>{
+    const f=await linked();await closeSocketWhatsApp();
+    const find=db.setting.findUnique.bind(db.setting);let release!:(value:null)=>void;
+    const blocked=new Promise<null>(resolve=>{release=resolve;});let reading=false;
+    vi.spyOn(db.setting,'findUnique').mockImplementation((input:any)=>{
+      if(input.where.key===`whatsapp-contacts:${f.sender.id}`){reading=true;return blocked as ReturnType<typeof db.setting.findUnique>;}
+      return find(input);
+    });
+    try{
+      await f.provider.connect();await vi.waitFor(()=>expect(reading).toBe(true));
+      await f.provider.disconnect();
+      await f.provider.connect();const fresh=mocks.instances.at(-1);
+      expect(fresh.options.auth.creds.registered).toBe(false);
+      fresh.ev.emit('connection.update',{qr:'fresh-qr-while-old-cache-is-blocked'});
+      await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:f.sender.id}})).toMatchObject({status:'WAITING_QR',phone:null,qrCode:expect.stringMatching(/^data:image\/png;base64,/)}));
+    }finally{release(null);}
   });
   it('does not restore a stale connected sender snapshot after logout has completed',async()=>{
     const f=await linked();const snapshot=await db.sender.findUniqueOrThrow({where:{id:f.sender.id}});

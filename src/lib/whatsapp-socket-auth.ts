@@ -2,6 +2,14 @@ import type { AuthenticationState, SignalDataSet, SignalDataTypeMap } from 'bail
 import { db } from './db';
 import { AppError, decrypt, encrypt, hash } from './security';
 
+const pendingWrites = new Map<string, Set<Promise<void>>>();
+
+// Errored sockets may have left the provider's session map while their last
+// database write is still running. Cleanup must account for those writes too.
+export async function flushSocketAuthWrites(senderId: string) {
+  await Promise.allSettled([...(pendingWrites.get(senderId) || [])]);
+}
+
 export async function socketAuthState(senderId: string) {
   const { BufferJSON, initAuthCreds, proto } = await import('baileys');
   const prefix = `whatsapp-socket-auth:${senderId}:`;
@@ -20,6 +28,14 @@ export async function socketAuthState(senderId: string) {
   const write = (task: () => Promise<void>) => {
     // Keep failures sticky: continuing after losing a Signal key can corrupt a session.
     writes = writes.then(async () => { if (active) await task(); });
+    const pending = pendingWrites.get(senderId) || new Set<Promise<void>>();
+    pendingWrites.set(senderId, pending); pending.add(writes);
+    const tracked = writes;
+    const release = () => {
+      pending.delete(tracked);
+      if (!pending.size && pendingWrites.get(senderId) === pending) pendingWrites.delete(senderId);
+    };
+    void tracked.then(release, release);
     return writes;
   };
   const save = async (key: string, json: string) => {
@@ -50,6 +66,7 @@ export async function socketAuthState(senderId: string) {
         })));
         return write(async () => {
           for (const { key, json } of entries) {
+            if (!active) return;
             if (json === null) await db.setting.deleteMany({ where: { key } });
             else await save(key, json);
           }
@@ -71,5 +88,6 @@ export async function socketAuthState(senderId: string) {
 }
 
 export async function clearSocketAuth(senderId: string) {
+  await flushSocketAuthWrites(senderId);
   await db.setting.deleteMany({ where: { key: { startsWith: `whatsapp-socket-auth:${senderId}:` } } });
 }

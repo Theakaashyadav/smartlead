@@ -1,4 +1,4 @@
-﻿import { test, expect } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import { FEEDBACK_STATUSES } from '../../src/lib/feedback-statuses';
 import type { Page } from '@playwright/test';
 async function login(page:any){await page.goto('/login');await page.getByRole('button',{name:'Log in',exact:true}).click();await expect(page).toHaveURL(/dashboard/);await expect(page.getByRole('heading',{name:'Your leads. Sent automatically.'})).toBeVisible();}
@@ -9,7 +9,7 @@ async function expectCentered(page:any){
 
 async function testFlowWorkspace(page:Page,connected=true){
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,whatsappLoginMode:'qr',account:connected?{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null}:null,sheets:[]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts:[]}}}));
   await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
 }
@@ -163,7 +163,7 @@ test('login opens two connection cards and the real local connection pages',asyn
 test('a pasted sheet link offers Apps Script code and checks access before connecting',async({page})=>{
   const sheet={id:'script-sheet-test',name:'Private leads',worksheetName:'Incoming',appsScriptConnected:true,enabled:false,leadCount:0,recipients:[],lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[] as typeof sheet[]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts:[]}}}));await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts:[]}}}));await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
   const url='https://docs.google.com/spreadsheets/d/script-test-spreadsheet-123456789/edit#gid=42';
   let prepared:any;let checked:any;let saved:any;let popups=0;page.on('popup',()=>{popups++;});
   await page.route('**/api/simple/sheets/script',route=>{prepared=route.request().postDataJSON();return route.fulfill({json:{data:{setupId:'test-setup',sheetUrl:url,code:'function doPost(e) { return ContentService.createTextOutput("test"); }'}}});});
@@ -184,7 +184,7 @@ test('a pasted sheet link offers Apps Script code and checks access before conne
 test('Apps Script reconnect keeps the existing sheet and recipients',async({page})=>{
   const sheet={id:'existing-sheet',name:'Existing leads',worksheetName:'Incoming',sendFeedbackLink:false,appsScriptConnected:false,enabled:false,leadCount:9,recipients:[{name:'Person',phone:'+919876543210'}],lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:null,sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));let prepared:any;
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));let prepared:any;
   await page.route('**/api/simple/sheets/script',route=>{prepared=route.request().postDataJSON();return route.fulfill({json:{data:{setupId:'existing-setup',sheetUrl:'https://docs.google.com/spreadsheets/d/existing-test-spreadsheet-123456789/edit#gid=42',code:'function doPost(e) {}'}}});});
   await page.route('**/api/simple/sheets/script/check',route=>route.fulfill({json:{data:{scriptSetupId:'existing-setup',spreadsheetId:'existing-test-spreadsheet-123456789',title:sheet.name,gid:42,canRead:true,canWrite:true,tabs:[{id:42,name:'Incoming',headers:['Name','Phone']}]}}}));
   await page.route('**/api/simple/sheets',route=>{expect(route.request().postDataJSON().sendFeedbackLink).toBe(false);sheet.appsScriptConnected=true;return route.fulfill({json:{data:{id:sheet.id,reauthorized:true}}});});
@@ -204,7 +204,7 @@ test('Apps Script deployment errors keep the code and retry form available on mo
 test('an existing sheet project can be changed without reconnecting its script',async({page})=>{
   const sheet={id:'project-sheet',name:'Meta sheet title',project:'Old project',sendFeedbackLink:true,worksheetName:'Incoming',appsScriptConnected:true,enabled:false,leadCount:9,recipients:[],lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:null,sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));let saved:any;let scriptOpened=false;
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));let saved:any;let scriptOpened=false;
   await page.route('**/api/simple/sheets/script',route=>{scriptOpened=true;return route.abort();});
   await page.route('**/api/simple/sheets/project-sheet/project',route=>{saved=route.request().postDataJSON();sheet.project=saved.project;sheet.sendFeedbackLink=saved.sendFeedbackLink;return route.fulfill({json:{data:{project:sheet.project,sendFeedbackLink:sheet.sendFeedbackLink}}});});
   await login(page);await page.goto('/sheets');await page.getByRole('button',{name:'Edit project',exact:true}).click();
@@ -219,7 +219,7 @@ test('an existing sheet project can be changed without reconnecting its script',
 test('feedback links switch live per sheet without reconnecting and keep the saved state after an error',async({page})=>{
   const sheet={id:'live-feedback-sheet',name:'Live feedback leads',project:'Corbett Meadows',sendFeedbackLink:undefined as boolean|undefined,worksheetName:'Incoming',appsScriptConnected:true,enabled:true,leadCount:2,recipients:[{name:'Aman',phone:'+919876543211'}],lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:false,account:null,sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   let requests=0,reconnects=0,recipientChanges=0;
   await page.route('**/api/simple/sheets/script',route=>{reconnects++;return route.abort();});
   await page.route('**/api/simple/sheets/live-feedback-sheet/recipients',route=>{recipientChanges++;return route.abort();});
@@ -241,7 +241,7 @@ test('feedback links switch live per sheet without reconnecting and keep the sav
 test('offline WhatsApp connections show an error and keep the retry button usable',async({page})=>{
   const workerMessage='WhatsApp connection service is offline. Start the SmartLead worker on your hosting server, then try again.';
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:false,workerMessage,whatsappLoginMode:'background',account:{id:'web',status:'CONNECTING',phone:null,qrCode:'data:image/png;base64,expired',lastError:null},sheets:[]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   let connections=0;
   await page.route('**/api/simple/whatsapp/connect',route=>{connections++;return route.fulfill({status:503,json:{error:{code:'WHATSAPP_WORKER_OFFLINE',message:workerMessage}}});});
   await login(page);await page.goto('/whatsapp');
@@ -254,14 +254,15 @@ test('offline WhatsApp connections show an error and keep the retry button usabl
 
 test('WhatsApp connect shows progress then the worker QR code without opening another window',async({page})=>{
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,whatsappLoginMode:'qr',account:null as null|{id:string;status:string;phone:null;qrCode:string|null;lastError:null},sheets:[]};
-  let connections=0;let connectionReads=0;let windows=0;page.on('popup',()=>{windows++;});
-  await page.route('**/api/simple/state',route=>{
-    if(state.account&&++connectionReads>1)state.account={...state.account,status:'WAITING_QR',qrCode:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQYQAAAAASUVORK5CYII='};
+  let connections=0;let qrReady=false;let windows=0;page.on('popup',()=>{windows++;});
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>{
+    if(state.account&&qrReady)state.account={...state.account,status:'WAITING_QR',qrCode:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQYQAAAAASUVORK5CYII='};
     return route.fulfill({json:{data:state}});
   });
   await page.route('**/api/simple/whatsapp/connect',route=>{connections++;state.account={id:'web',status:'CONNECTING',phone:null,qrCode:null,lastError:null};return route.fulfill({json:{data:{connecting:true}}});});
   await login(page);await page.goto('/whatsapp');await page.getByRole('button',{name:'Connect WhatsApp',exact:true}).click();
   await expect(page.getByText('Connecting to WhatsApp…',{exact:true})).toBeVisible();
+  qrReady=true;
   await expect(page.getByRole('img',{name:/Scan this QR code/})).toBeVisible({timeout:10000});
   await expect(page.getByRole('button',{name:'Waiting for scan',exact:true})).toBeDisabled();
   await expect(page.getByText('On your phone, open WhatsApp → Linked devices → Link a device.',{exact:true})).toBeVisible();
@@ -271,7 +272,7 @@ test('WhatsApp connect shows progress then the worker QR code without opening an
 test('contact picker saves consecutive lead counts in selection order and centers on desktop and mobile',async({page})=>{
   const contacts=[{name:'Akash',phone:'+919876543210'},{name:'Aman',phone:'+919876543211'}];
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[{id:'sheet-test',name:'My leads',worksheetName:'Sheet1',enabled:false,leadCount:0,recipients:[],lastSyncError:null}]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts}}}));
   await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
   let saved:any;
@@ -319,7 +320,7 @@ test('saved phone names replace number labels without losing edited counts and s
   const phone='+919876543210';let contacts=[{name:phone,phone}];
   const sheet={id:'saved-name-sheet',name:'Saved contacts',worksheetName:'Leads',enabled:false,leadCount:0,recipients:[{name:phone,phone,leadCount:2}],notificationPhone:'+919876543218',executiveNotificationPhone:'+919876543216' as string|null,lastSyncError:null};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await page.route('**/api/simple/contacts',route=>route.fulfill({json:{data:{contacts}}}));
   await page.route('**/api/simple/contacts/refresh',route=>route.fulfill({json:{data:{refreshing:true}}}));
   await page.route('**/api/simple/sheets/saved-name-sheet/recipients',route=>{const saved=route.request().postDataJSON();sheet.recipients=saved.recipients;sheet.notificationPhone=saved.notificationPhone;sheet.executiveNotificationPhone=saved.executiveNotificationPhone;return route.fulfill({json:{data:{started:true}}});});
@@ -348,7 +349,7 @@ test('an enabled sheet deletes immediately without requiring pause',async({page}
   const sheet={id:'delete-active-sheet',name:'Active leads',worksheetName:'Incoming',enabled:true,leadCount:1,recipients:[{name:'Recipient',phone:'+919876543211'}],lastSyncError:null,delivery:{submitted:0,queued:1,failed:0,error:null}};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[sheet]};
   let deleted=0,paused=0;
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await page.route('**/api/simple/sheets/delete-active-sheet/pause',route=>{paused++;return route.fulfill({json:{data:{paused:true}}});});
   await page.route('**/api/simple/sheets/delete-active-sheet',route=>{expect(route.request().method()).toBe('DELETE');deleted++;state.sheets=[];return route.fulfill({json:{data:{deleted:true}}});});
   await login(page);await page.goto('/sheets');await page.getByRole('button',{name:'Delete Active leads',exact:true}).click();
@@ -360,7 +361,7 @@ test('an enabled sheet deletes immediately without requiring pause',async({page}
 
 test('sheet cards show queued, submitted and failed sends',async({page})=>{
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:{id:'web',status:'CONNECTED',phone:'+919876543212',qrCode:null,lastError:null},sheets:[{id:'sheet-status',name:'My leads',worksheetName:'Sheet1',enabled:true,leadCount:6,recipients:[{name:'Person',phone:'+919876543210'}],lastSyncError:null,delivery:{submitted:3,queued:2,failed:1,error:'This phone number is not registered on WhatsApp.'}}]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));
   await login(page);await page.goto('/sheets');
   await expect(page.getByText('Some sends need checking',{exact:true})).toBeVisible();
   await expect(page.getByText('3 submitted to WhatsApp · 2 queued · 1 need checking',{exact:true})).toBeVisible();
@@ -370,7 +371,7 @@ test('sheet update retry shows the script problem and clears waiting only after 
   const error='Apps Script failed while saving the output cells. Reconnect Apps Script and deploy a new version.';
   const sheet={id:'sheet-retry',name:'Lead updates',worksheetName:'Incoming',enabled:false,appsScriptConnected:true,leadCount:1,recipients:[],lastSyncError:null,writeback:{pending:1,failed:0,error:null as string|null}};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'legacy',name:'Test Organisation'},workerRunning:true,account:null,sheets:[sheet]};
-  await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));let calls=0;
+  await page.route(/\/api\/simple\/(?:state|whatsapp\/status)$/,route=>route.fulfill({json:{data:state}}));let calls=0;
   await page.route('**/api/simple/sheets/sheet-retry/writeback',route=>{calls++;sheet.writeback=calls===1?{pending:0,failed:1,error}:{pending:0,failed:0,error:null};return route.fulfill({json:{data:{attempted:1,remaining:calls===1?1:0,writeback:{status:calls===1?'ERROR':'SYNCED',error:calls===1?error:null}}}});});
   await login(page);await page.goto('/sheets');await expect(page.getByText('1 lead updating Google Sheet.',{exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Update sheet now',exact:true}).click();

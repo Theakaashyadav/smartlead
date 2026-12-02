@@ -135,7 +135,7 @@ describe('separate organisation accounts',()=>{
     const connect=await enqueue(db,'CONNECT',f.senderA.id,'stuck-connect');
     const contacts=await enqueue(db,'CONTACTS',f.senderA.id,'old-contacts');
     const foreign=await enqueue(db,'CONNECT',f.senderB.id,'other-connect');
-    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a)).toEqual({disconnecting:true});
+    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),f.a)).toMatchObject({disconnecting:true,account:{status:'DISCONNECTING',phone:null,qrCode:null}});
     expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'DISCONNECTING',qrCode:null,lastError:null});
     expect(await db.job.count({where:{id:{in:[connect.id,contacts.id]},status:'COMPLETED'}})).toBe(2);
     expect(await db.job.findUniqueOrThrow({where:{id:foreign.id}})).toMatchObject({status:'PENDING'});
@@ -154,7 +154,7 @@ describe('separate organisation accounts',()=>{
     const disconnect=vi.spyOn(WebWhatsAppProvider.prototype,'disconnect').mockImplementation(async()=>{await db.sender.update({where:{id:f.senderA.id},data:{status:'DISCONNECTED',qrCode:null}});});
     const logout=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'DISCONNECT',status:'PENDING'}});
     await processJob(logout.id);expect(disconnect).toHaveBeenCalledOnce();
-    expect(await simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a)).toEqual({connecting:true});
+    expect(await simpleAction(['whatsapp','connect'],'POST',new Request('http://localhost'),f.a)).toMatchObject({connecting:true,account:{status:'CONNECTING'}});
     expect(await db.sender.findUniqueOrThrow({where:{id:f.senderA.id}})).toMatchObject({status:'CONNECTING',qrCode:null});
     expect(await db.job.count({where:{entityId:f.senderA.id,type:'CONNECT',status:'PENDING'}})).toBe(1);
   });
@@ -170,7 +170,7 @@ describe('separate organisation accounts',()=>{
   });
   it('reserves an initial account reset before its first connection has created a sender',async()=>{
     const owner=await registerOrganization({name:'Owner',organizationName:'Agency',email:'first@example.test',password});
-    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),owner)).toEqual({disconnecting:true});
+    expect(await simpleAction(['whatsapp','disconnect'],'POST',new Request('http://localhost'),owner)).toMatchObject({disconnecting:true,account:{status:'DISCONNECTING'}});
     const sender=await db.sender.findFirstOrThrow({where:{organizationId:owner.organizationId}});
     expect(sender).toMatchObject({id:`smartlead-web-${owner.organizationId}`,status:'DISCONNECTING',qrCode:null});
     await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
@@ -189,6 +189,16 @@ describe('separate organisation accounts',()=>{
     const fresh=await db.job.findFirstOrThrow({where:{entityId:f.senderA.id,type:'CONNECT',status:'PENDING'}});
     expect(fresh.id).not.toBe(old.id);
     expect(await db.job.findUniqueOrThrow({where:{id:old.id}})).toMatchObject({status:'COMPLETED'});
+  });
+  it('serves the latest QR without loading sheets or delivery summaries and scopes the status to the signed-in organisation',async()=>{
+    const f=await fixture();await request('auth/login','POST',{email:f.a.email,password});
+    await db.setting.create({data:{key:'simple:worker',value:{at:Date.now()}}});
+    await db.sender.update({where:{id:f.senderA.id},data:{status:'WAITING_QR',qrCode:'fresh-one-qr'}});
+    const sheets=vi.spyOn(db.sheet,'findMany'),messages=vi.spyOn(db.message,'groupBy');
+    const response=await request('simple/whatsapp/status');
+    expect(response.status).toBe(200);expect(response.headers.get('cache-control')).toBe('no-store');
+    expect((await response.json()).data).toEqual({account:{id:f.senderA.id,phone:null,status:'WAITING_QR',qrCode:'fresh-one-qr',lastError:null},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr'});
+    expect(sheets).not.toHaveBeenCalled();expect(messages).not.toHaveBeenCalled();
   });
   it('allows offline logout through the management API and blocks login until its reset completes',async()=>{
     const f=await fixture();await request('auth/login','POST',{email:f.a.email,password});

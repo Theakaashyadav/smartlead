@@ -1,5 +1,5 @@
 import { clearTestModels } from './database-fixture';
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '@/lib/db';
 import { AppError, checkOrigin, decrypt, encrypt, hash, passwordHash, signedFeedbackToken, verifyFeedbackSignature, verifyPassword } from '@/lib/security';
 import { chooseRecipients } from '@/lib/distribution';
@@ -13,7 +13,7 @@ import { safeCell } from '@/lib/reports';
 import { detectColumns, SIMPLE_TEMPLATE, spreadsheetIdentity } from '@/lib/simple-shared';
 import { simpleAction } from '@/lib/simple';
 import { NativeWhatsAppProvider, detachNativeWhatsApp, nativeBrowserEndpoint, nativeProfilePath, whatsappBrowserArguments } from '@/lib/whatsapp-native';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectPublicSpreadsheet, parseSheetCSV, PublicSheetsProvider } from '@/lib/public-sheets';
 
@@ -108,6 +108,19 @@ describe('public Google Sheets links',()=>{
   });
 });
 describe('original WhatsApp Web login',()=>{
+  let directory:string;
+  beforeEach(async()=>{
+    directory=await mkdtemp(path.resolve('data','native-login-reset-'));
+    vi.stubEnv('WHATSAPP_PROFILE_DIR',path.join(directory,'profiles'));
+    vi.stubEnv('WHATSAPP_SESSION_DIR',path.join(directory,'sessions'));
+    vi.stubEnv('WHATSAPP_REMOTE_AUTH_DIR',path.join(directory,'archives'));
+  });
+  afterEach(async()=>{
+    await detachNativeWhatsApp();
+    const root=path.resolve('data'),target=path.resolve(directory),relative=path.relative(root,target);
+    if(!relative.startsWith('native-login-reset-')||relative.includes(path.sep))throw new Error('Invalid native test cleanup path');
+    await rm(target,{recursive:true,force:true});
+  });
   it('closes a browser that finishes opening after logout without restoring the session',async()=>{
     vi.stubEnv('WHATSAPP_LOGIN_MODE','background');
     const id=`native-cancel-opening-${process.pid}`,profile=nativeProfilePath(id);
@@ -127,6 +140,7 @@ describe('original WhatsApp Web login',()=>{
     expect(nativeMocks.connect).toHaveBeenCalledOnce();expect(browser.close).toHaveBeenCalledOnce();expect(browser.once).not.toHaveBeenCalled();
     expect(nativeMocks.instances).toHaveLength(0);expect(await provider.getConnectionStatus()).toBe('DISCONNECTED');
     expect((await db.sender.findUniqueOrThrow({where:{id}})).status).toBe('DISCONNECTED');
+    await expect(readFile(path.join(profile,'DevToolsActivePort'))).rejects.toMatchObject({code:'ENOENT'});
   });
   it('ignores a completed login check from a browser that was logged out',async()=>{
     vi.stubEnv('WHATSAPP_LOGIN_MODE','background');
@@ -141,6 +155,49 @@ describe('original WhatsApp Web login',()=>{
     await provider.connect();await provider.disconnect();finish(true);
     await vi.waitFor(async()=>expect((await db.sender.findUniqueOrThrow({where:{id}})).status).toBe('DISCONNECTED'));
     expect(nativeMocks.instances).toHaveLength(0);expect(browser.close).toHaveBeenCalledOnce();
+  });
+  it('removes a linked browser profile even when the remote SDK logout request stalls',async()=>{
+    vi.stubEnv('WHATSAPP_LOGIN_MODE','background');
+    const id=`native-clear-login-${process.pid}`,profile=nativeProfilePath(id);
+    await mkdir(profile,{recursive:true});await writeFile(path.join(profile,'DevToolsActivePort'),'43210\n/devtools/browser/clear-login');await writeFile(path.join(profile,'SmartLeadBrowserMode'),'background');await writeFile(path.join(profile,'saved-auth'),'old-login');
+    vi.stubGlobal('fetch',vi.fn(async()=>Response.json({webSocketDebuggerUrl:'ws://127.0.0.1:43210/devtools/browser/clear-login'})));
+    const page={url:()=> 'https://web.whatsapp.com/',isClosed:()=>false,evaluate:vi.fn(async fn=>String(fn).includes('querySelector')?true:undefined)};
+    const browser={connected:true,pages:async()=>[page],once:vi.fn(),close:vi.fn(async()=>{})};nativeMocks.connect.mockResolvedValue(browser);
+    const sender=await db.sender.create({data:{organizationId:'legacy',id,name:'WhatsApp',provider:'WEB',phone:'+919876543210',lastConnectedAt:new Date()}}),provider=new NativeWhatsAppProvider(sender);
+    await provider.connect();await vi.waitFor(async()=>expect((await db.sender.findUniqueOrThrow({where:{id}})).status).toBe('CONNECTED'));
+    let finish!:()=>void;const remoteLogout=new Promise<void>(resolve=>{finish=resolve;});
+    vi.spyOn(nativeMocks.instances[0],'logout').mockReturnValue(remoteLogout);
+    try{
+      await provider.disconnect();
+      expect(browser.close).toHaveBeenCalledOnce();await expect(readFile(path.join(profile,'saved-auth'))).rejects.toMatchObject({code:'ENOENT'});
+      expect(await db.sender.findUniqueOrThrow({where:{id}})).toMatchObject({status:'DISCONNECTED',phone:null,lastConnectedAt:null,qrCode:null,lastError:null});
+    }finally{finish();}
+  });
+  it('keeps logout pending and preserves the profile until browser closure succeeds',async()=>{
+    vi.stubEnv('WHATSAPP_LOGIN_MODE','background');
+    const id=`native-retry-close-${process.pid}`,profile=nativeProfilePath(id);
+    await mkdir(profile,{recursive:true});await writeFile(path.join(profile,'DevToolsActivePort'),'43210\n/devtools/browser/retry-close');await writeFile(path.join(profile,'SmartLeadBrowserMode'),'background');await writeFile(path.join(profile,'saved-auth'),'old-login');
+    vi.stubGlobal('fetch',vi.fn(async()=>Response.json({webSocketDebuggerUrl:'ws://127.0.0.1:43210/devtools/browser/retry-close'})));
+    const page={url:()=> 'https://web.whatsapp.com/',isClosed:()=>false,evaluate:vi.fn().mockResolvedValue(undefined),$:vi.fn().mockResolvedValue(null)};
+    const browser={connected:true,pages:async()=>[page],once:vi.fn(),close:vi.fn().mockRejectedValue(new Error('Browser is still running'))};nativeMocks.connect.mockResolvedValue(browser);
+    const sender=await db.sender.create({data:{organizationId:'legacy',id,name:'WhatsApp',provider:'WEB'}}),provider=new NativeWhatsAppProvider(sender);
+    await provider.connect();await expect(provider.disconnect()).rejects.toMatchObject({code:'WHATSAPP_LOGOUT_PENDING'});
+    expect((await db.sender.findUniqueOrThrow({where:{id}})).status).toBe('DISCONNECTING');expect(await readFile(path.join(profile,'saved-auth'),'utf8')).toBe('old-login');
+    browser.close.mockResolvedValue(undefined);await provider.disconnect();
+    expect((await db.sender.findUniqueOrThrow({where:{id}})).status).toBe('DISCONNECTED');await expect(readFile(path.join(profile,'saved-auth'))).rejects.toMatchObject({code:'ENOENT'});
+  });
+  it('does not replay a stale background connection after logout has cleared the account',async()=>{
+    vi.stubEnv('WHATSAPP_LOGIN_MODE','background');
+    const id=`native-stale-connect-${process.pid}`,profile=nativeProfilePath(id);
+    await mkdir(profile,{recursive:true});await writeFile(path.join(profile,'DevToolsActivePort'),'43210\n/devtools/browser/stale-connect');await writeFile(path.join(profile,'SmartLeadBrowserMode'),'background');
+    vi.stubGlobal('fetch',vi.fn(async()=>Response.json({webSocketDebuggerUrl:'ws://127.0.0.1:43210/devtools/browser/stale-connect'})));
+    const page={url:()=> 'https://web.whatsapp.com/',isClosed:()=>false,evaluate:vi.fn().mockResolvedValue(undefined),$:vi.fn().mockResolvedValue(null)};
+    const browser={connected:true,pages:async()=>[page],once:vi.fn(),close:vi.fn(async()=>{})};nativeMocks.connect.mockResolvedValue(browser);
+    const sender=await db.sender.create({data:{organizationId:'legacy',id,name:'WhatsApp',provider:'WEB',status:'CONNECTED'}}),provider=new NativeWhatsAppProvider(sender);
+    await provider.connect();const stale=await db.sender.findUniqueOrThrow({where:{id}});await provider.disconnect();nativeMocks.connect.mockClear();
+    await new NativeWhatsAppProvider(stale).connect({interactive:false,requireActive:true});
+    expect(nativeMocks.connect).not.toHaveBeenCalled();await expect(readFile(profile)).rejects.toMatchObject({code:'ENOENT'});
+    expect(await db.sender.findUniqueOrThrow({where:{id}})).toMatchObject({status:'DISCONNECTED',phone:null,lastConnectedAt:null,qrCode:null});
   });
   it('links and sends in a background browser without ever opening a desktop window',async()=>{
     vi.stubEnv('WHATSAPP_LOGIN_MODE','background');

@@ -50,7 +50,7 @@ describe('worker embedded in the website process',()=>{
     mocks.connect.mockReturnValue(opening);
     const service=startWorkerService();services.push(service);
     try{
-      await vi.waitFor(()=>expect(mocks.connect).toHaveBeenCalledWith({interactive:false}));
+      await vi.waitFor(()=>expect(mocks.connect).toHaveBeenCalledWith({interactive:false,requireActive:true}));
       expect(mocks.provider).toHaveBeenCalledWith(expect.objectContaining({id:sender.id}));
       expect(workerHeartbeatFresh((await db.setting.findUniqueOrThrow({where:{key:'simple:worker'}})).value)).toBe(true);
       await vi.waitFor(()=>expect(mocks.drain.mock.calls.some(call=>call[4]?.includes('DISCONNECT'))).toBe(true));
@@ -74,7 +74,7 @@ describe('worker embedded in the website process',()=>{
       if(saved)await db.setting.create({data:{key:`whatsapp-socket-auth:${id}:creds`,value:{encrypted:'saved-session'}}});
     }
     const service=startWorkerService();services.push(service);
-    await vi.waitFor(()=>expect(mocks.connect).toHaveBeenCalledWith({interactive:false}));
+    await vi.waitFor(()=>expect(mocks.connect).toHaveBeenCalledWith({interactive:false,requireActive:true}));
     expect(mocks.provider.mock.calls.map(call=>call[0].id)).toEqual(['worker-restore-saved']);
   });
   it('keeps sheet writes running while WhatsApp contacts are still loading',async()=>{

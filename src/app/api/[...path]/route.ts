@@ -14,6 +14,7 @@ import { inspectSpreadsheet } from '@/lib/google';
 import { whatsappProvider } from '@/lib/whatsapp';
 import { csv, reportRows, safeCell } from '@/lib/reports';
 import { simpleAction } from '@/lib/simple';
+import { wakeWhatsAppWorker } from '@/lib/whatsapp-worker-wake';
 import { organizationSettingKey, registerOrganization, registrationSchema } from '@/lib/organizations';
 import { phoneCredentialsSchema, setPhoneLogin } from '@/lib/phone-login';
 import { feedbackBaseURL } from '@/lib/feedback-url';
@@ -226,6 +227,7 @@ async function handler(request:Request,context:Context):Promise<Response> {
       if(path[2]==='connect'&&method==='POST'){
         if(sender.provider!=='DEMO')await requireWhatsAppWorker();
         await transaction(async tx=>{await assertWhatsAppLoginAvailable(tx,id);const current=await tx.sender.findUniqueOrThrow({where:{id}});if(current.status!=='CONNECTED')await tx.sender.update({where:{id},data:{status:'CONNECTING',lastError:null,qrCode:null}});await enqueue(tx,'CONNECT',id,`connect:${id}:${opaqueToken()}`);});
+        wakeWhatsAppWorker();
         await demoDrain(user.organizationId);await audit(user.id,'CONNECT_SENDER','sender',id);return ok({connecting:true});
       }
       if(path[2]==='disconnect'&&method==='POST'){await requestWhatsAppDisconnect(id);await demoDrain(user.organizationId);await audit(user.id,'DISCONNECT_SENDER','sender',id);return ok({disconnecting:true});}

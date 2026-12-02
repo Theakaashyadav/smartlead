@@ -15,6 +15,7 @@ import { closeSocketWhatsApp } from './whatsapp-socket';
 import { SEND_INTERVAL_MS, WORKER_IDLE_MS } from './automation-policy';
 import { recoverSheetOutputs, recoverUnavailableSheetWrites } from './sheet-output-recovery';
 import { ensureTemporaryStorage, maintainTemporaryStorage } from './temporary-leads';
+import { waitForWhatsAppCommand, whatsappCommandVersion } from './whatsapp-worker-wake';
 
 export function startWorkerService({closeDatabase=false}={}){
   const controller=new AbortController();
@@ -57,14 +58,15 @@ export function startWorkerService({closeDatabase=false}={}){
       await db.setting.deleteMany({where:{key:'simple:worker-error'}});
       console.log('SmartLead worker started. Automation jobs are stored in the application database.');
       let maintainedAt=0;
-      const loop=async(name:string,task:()=>Promise<unknown>,interval:number)=>{
+      const loop=async(name:string,task:()=>Promise<unknown>,interval:number,connectionControl=false)=>{
         while(!stopping()){
+          const version=whatsappCommandVersion();
           try{stage=name;await task();}
           catch(error){
             if(databaseFailure(error))throw error;
             console.error(JSON.stringify({level:'error',event:'scheduler_error',stage:name}));
           }
-          if(!stopping())await pause(interval);
+          if(!stopping())await (connectionControl?waitForWhatsAppCommand(version,interval,controller.signal):pause(interval));
         }
       };
       const restore=async()=>{
@@ -82,7 +84,7 @@ export function startWorkerService({closeDatabase=false}={}){
             if(stopping()||!sender||!statuses.includes(sender.status)||logout)return;
             if(sender.status==='ERROR'&&!await db.setting.findUnique({where:{key:`whatsapp-socket-auth:${id}:creds`},select:{key:true}}))return;
             if(stopping())return;
-            await whatsappProvider(sender).connect({interactive:false});
+            await whatsappProvider(sender).connect({interactive:false,requireActive:true});
           }catch(error){
             if(databaseFailure(error))throw error;
             console.error(JSON.stringify({level:'error',event:'whatsapp_restore_failed'}));
@@ -93,8 +95,8 @@ export function startWorkerService({closeDatabase=false}={}){
       // hold up logout commands or the rest of the worker.
       const loops=[
         socketWhatsApp()?loop('restore',restore,15000):restore(),
-        loop('connect',()=>drainJobs(10,0,undefined,()=>!stopping(),['CONNECT']),WORKER_IDLE_MS),
-        loop('disconnect',()=>drainJobs(10,0,undefined,()=>!stopping(),['DISCONNECT']),WORKER_IDLE_MS),
+        loop('connect',()=>drainJobs(10,0,undefined,()=>!stopping(),['CONNECT']),WORKER_IDLE_MS,true),
+        loop('disconnect',()=>drainJobs(10,0,undefined,()=>!stopping(),['DISCONNECT']),WORKER_IDLE_MS,true),
         loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['ASSIGN','SEND','NOTIFY','TEST_FLOW']),WORKER_IDLE_MS),
         loop('sheets',async()=>{
           const maintenance=Date.now()-maintainedAt>=60000;
