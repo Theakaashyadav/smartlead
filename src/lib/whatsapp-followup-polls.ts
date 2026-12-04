@@ -101,8 +101,10 @@ export async function bindWebFollowupPoll(senderId:string,phone:string,messageVa
       const payload=readFollowupPollPayload(row.encryptedPayload),expected=payload?.web&&Buffer.from(payload.web.secret,'base64');
       if(!payload?.web||!expected||expected.length!==32||!timingSafeEqual(secret,expected))continue;
       if(!isActive())return null;
-      const changed=await db.whatsAppFollowupMessage.updateMany({where:{id:row.id,senderId,status:'PROCESSING',claimToken:row.claimToken,providerMessageId:row.providerMessageId},data:{providerMessageId,encryptedPayload:encrypt(JSON.stringify({...payload,web:{...payload.web,providerMessageId}}))}});
-      if(changed.count)saved=await currentPoll(senderId,providerMessageId,phone);
+      await db.whatsAppFollowupMessage.updateMany({where:{id:row.id,senderId,status:'PROCESSING',claimToken:row.claimToken,providerMessageId:row.providerMessageId},data:{providerMessageId,encryptedPayload:encrypt(JSON.stringify({...payload,web:{...payload.web,providerMessageId}}))}});
+      // The local creation callback and send result may bind the same poll at
+      // once. Adopt the winner only after rechecking its peer and secret below.
+      saved=await currentPoll(senderId,providerMessageId,phone);
       break;
     }
   }

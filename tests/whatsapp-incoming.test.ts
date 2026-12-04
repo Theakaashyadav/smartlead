@@ -12,6 +12,7 @@ import {decrypt,encrypt} from '@/lib/security';
 import {ensureWhatsAppFollowupStorage} from '@/lib/whatsapp-followup-storage';
 import {registerWebClient,WebWhatsAppProvider} from '@/lib/whatsapp';
 import {Poll} from 'whatsapp-web.js';
+import {bindWebFollowupPoll} from '@/lib/whatsapp-followup-polls';
 
 const now=()=>Math.floor(Date.now()/1000);
 const socketMessage=(overrides:Record<string,unknown>={})=>({key:{id:'incoming-one',remoteJid:'919876543211@s.whatsapp.net',fromMe:false},messageTimestamp:now(),pushName:'Yash Patne',message:{conversation:'Hello! Can I get more info on this?'},...overrides});
@@ -36,6 +37,21 @@ async function browserPollFixture(){
 }
 
 describe('browser and native poll choices',()=>{
+  it('adopts the same secret-bound poll when creation and send-result callbacks race to bind its ID',async()=>{
+    const f=await browserPollFixture();
+    // Both callbacks saw the question before either callback reserved its key.
+    vi.spyOn(db.whatsAppFollowupMessage,'findFirst').mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    vi.spyOn(db.whatsAppFollowupMessage,'findMany').mockResolvedValue([f.message]);
+    const writes=vi.spyOn(db.whatsAppFollowupMessage,'updateMany');
+    const results=await Promise.all([
+      bindWebFollowupPoll(f.sender.id,f.conversation.phone,f.parent),
+      bindWebFollowupPoll(f.sender.id,f.conversation.phone,f.parent),
+    ]);
+    expect((await Promise.all(writes.mock.results.map(result=>result.value))).map(result=>result.count).sort()).toEqual([0,1]);
+    for(const result of results)expect(result?.row).toMatchObject({id:f.message.id,providerMessageId:f.id});
+    expect(await bindWebFollowupPoll(f.sender.id,f.conversation.phone,{...f.parent,messageSecret:Array(32).fill(9)})).toBeNull();
+  });
+
   it('binds the pre-persisted secret to its own poll and accepts a new vote on an old cached parent',async()=>{
     const f=await browserPollFixture();
     expect(await captureWebFollowupPoll(f.sender.id,{...f.parent,rawData:{isNewMsg:true}})).toBe(true);
@@ -62,7 +78,7 @@ describe('browser and native poll choices',()=>{
   it('captures one durable answer through vote_update and fences a retired browser/native session',async()=>{
     const f=await browserPollFixture(),client=new EventEmitter() as any;client.getContactLidAndPhone=async()=>[];
     let active=true;attachWebIncomingMessages(f.sender.id,client,()=>active);
-    const at=Date.now();client.emit('vote_update',f.vote());
+    const at=Date.now();vi.spyOn(Date,'now').mockReturnValue(at);client.emit('vote_update',f.vote());
     await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledOnce());
     expect(received.capture.mock.calls[0][0]).toMatchObject({receivedAt:at,choice:{messageId:f.id,option:f.options[0]}});
     active=false;client.emit('vote_update',f.vote({selectedOptions:[{localId:1}]}));
