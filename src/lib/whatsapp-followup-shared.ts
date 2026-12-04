@@ -1,7 +1,15 @@
+export type WhatsAppAdMetadata={
+  id?:string;title?:string;body?:string;sourceUrl?:string;previewUrl?:string;imageUrl?:string;thumbnailUrl?:string;thumbnail?:string;
+  mediaType?:'IMAGE'|'VIDEO';sourceApp?:string;creativeText?:string;purpose?:string;purposeSource?:'MAPPING'|'TITLE'|'DESCRIPTION'|'IMAGE_TEXT';
+};
+export type WhatsAppAdContextDTO={
+  id:string;accountId:string;phone:string;name:string|null;ad:WhatsAppAdMetadata;purpose:string|null;
+  status:'PENDING'|'PROCESSING'|'DONE'|'UNAVAILABLE'|'FAILED';sourceKind:string;sourceTimestamp:string;receivedAt:string;processedAt:string|null;expiresAt:string;error:string|null;
+};
 export type IncomingWhatsAppMessage={
   accountId:string;messageId:string;from:string;name:string|null;body:string;
   timestamp:number;receivedAt?:number;hasMedia:boolean;
-  ad?:{id?:string;title?:string;body?:string;sourceUrl?:string};
+  ad?:WhatsAppAdMetadata;
   choice?:{messageId:string;option:string};
 };
 export type FollowupQuestion={id:string;text:string;options?:string[]};
@@ -25,6 +33,7 @@ export type FollowupConversation={
   questions:FollowupQuestion[];answers:FollowupAnswer[];recipient:{name:string;phone:string}|null;
   startedAt:string;lastInboundAt:string;lastOutboundAt:string|null;
   ad?:IncomingWhatsAppMessage['ad'];error:string|null;
+  purpose?:string|null;
 };
 export type FollowupMessage={
   id:string;direction:'IN'|'OUT';kind:string;body:string;status:string;recipient:string;

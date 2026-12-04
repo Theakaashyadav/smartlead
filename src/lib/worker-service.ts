@@ -17,11 +17,13 @@ import { recoverSheetOutputs, recoverUnavailableSheetWrites } from './sheet-outp
 import { ensureTemporaryStorage, maintainTemporaryStorage } from './temporary-leads';
 import { waitForWhatsAppCommand, whatsappCommandVersion } from './whatsapp-worker-wake';
 import { ensureWhatsAppFollowupStorage, maintainWhatsAppFollowups } from './whatsapp-followup';
+import { maintainWhatsAppAdContexts } from './whatsapp-ad-context';
 
 export function startWorkerService({closeDatabase=false}={}){
   const controller=new AbortController();
   const lease=new WorkerLease();
   let databaseReady=false;
+  let ownsLease=false;
   let fatalHeartbeat=false;
   let renewing:Promise<void>|undefined;
   let stage='database';
@@ -40,6 +42,7 @@ export function startWorkerService({closeDatabase=false}={}){
       await pause(3000);
     }
     if(stopping())return;
+    ownsLease=true;
     const heartbeat=()=>{
       if(renewing||stopping())return;
       renewing=(async()=>{if(!await lease.renew())throw new Error('Worker lease lost');})().catch(()=>{
@@ -110,6 +113,7 @@ export function startWorkerService({closeDatabase=false}={}){
         loop('contacts',()=>drainJobs(5,0,undefined,()=>!stopping(),['CONTACTS']),1000),
         loop('temporary-storage',()=>maintainTemporaryStorage(),5000),
         loop('whatsapp-followups',()=>maintainWhatsAppFollowups(),5000),
+        loop('whatsapp-ad-contexts',()=>maintainWhatsAppAdContexts(),5000),
         (async()=>{if(!isDemo()){await recoverSheetOutputs();await recoverUnavailableSheetWrites();}})(),
       ];
       try{await Promise.all(loops);}catch(error){controller.abort();await Promise.allSettled(loops);throw error;}
@@ -132,6 +136,7 @@ export function startWorkerService({closeDatabase=false}={}){
   }).finally(async()=>{
     controller.abort();
     await closeSocketWhatsApp().catch(()=>{});
+    if(ownsLease){const {closeWhatsAppCreativeOCR}=await import('./whatsapp-creative-ocr');await closeWhatsAppCreativeOCR().catch(()=>{});}
     await detachNativeWhatsApp({closeBackground:process.env.NODE_ENV==='production'}).catch(()=>{});
     await closePublicSheetEditor().catch(()=>{});
     await lease.release().catch(()=>{});

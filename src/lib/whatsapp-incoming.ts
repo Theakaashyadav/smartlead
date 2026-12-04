@@ -10,6 +10,7 @@ type IncomingOptions={
   contactName?:(phone:string)=>string|undefined;
   isActive?:()=>boolean;
   ownJids?:string[];
+  history?:boolean;
 };
 const object=(value:unknown):RecordValue=>value&&typeof value==='object'&&!Array.isArray(value)?value as RecordValue:{};
 const text=(value:unknown,limit=8000)=>typeof value==='string'?value.replace(/\u0000/g,'').trim().slice(0,limit):'';
@@ -91,30 +92,68 @@ function timestamp(value:unknown):number|null{
 
 function sourceURL(value:unknown){
   const raw=text(value,2048);
-  try{const url=new URL(raw);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password?raw:undefined;}catch{return undefined;}
+  try{const url=new URL(raw);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password&&!/\.svgz?\/?$/i.test(decodeURIComponent(url.pathname))?url.href:undefined;}catch{return undefined;}
+}
+
+const MAX_AD_THUMBNAIL=128*1024;
+function creativeThumbnail(value:unknown):string|undefined{
+  let bytes:Buffer;
+  if(value instanceof Uint8Array){if(value.length>MAX_AD_THUMBNAIL)return;bytes=Buffer.from(value);}
+  else if(Array.isArray(value)){
+    if(value.length>MAX_AD_THUMBNAIL||!value.every(byte=>Number.isInteger(byte)&&byte>=0&&byte<=255))return;
+    bytes=Buffer.from(value);
+  }else if(typeof value==='string'){
+    if(value.length>Math.ceil(MAX_AD_THUMBNAIL/3)*4+64)return;
+    const base64=value.startsWith('data:')?value.match(/^data:image\/(?:jpeg|png);base64,([A-Za-z0-9+/]+={0,2})$/)?.[1]:value;
+    if(!base64||!/^[A-Za-z0-9+/]+={0,2}$/.test(base64))return;
+    bytes=Buffer.from(base64,'base64');
+  }else{
+    const buffer=object(value);
+    if(buffer.type==='Buffer')return creativeThumbnail(buffer.data);
+    const keys=Object.keys(buffer);
+    return keys.length>0&&keys.length<=MAX_AD_THUMBNAIL&&keys.every((key,index)=>key===String(index))?creativeThumbnail(keys.map(key=>buffer[key])):undefined;
+  }
+  if(!bytes.length||bytes.length>MAX_AD_THUMBNAIL)return;
+  const mime=bytes.length>=8&&bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))?'image/png':bytes.length>=4&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255?'image/jpeg':null;
+  return mime?`data:${mime};base64,${bytes.toString('base64')}`:undefined;
+}
+
+type AdRecordInput={accountId:string;phone:string;ad:NonNullable<IncomingWhatsAppMessage['ad']>;providerMessageId:string;sourceTimestamp:number;receivedAt:number;name?:string|null;sourceKind:'INCOMING'|'AUTO_GREETING'|'HISTORY'|'CARD'};
+async function recordAd(input:AdRecordInput){
+  try{const {recordWhatsAppAdContext}=await import('./whatsapp-ad-context');await recordWhatsAppAdContext(input);}
+  catch{console.error(JSON.stringify({event:'whatsapp_ad_context_persist_failed'}));}
 }
 
 const adSource=(value:unknown)=>/^(?:ad|ads|ctwa|click[_ -]?to[_ -]?whatsapp|(?:fb|ig|facebook|instagram)[_ -]?ads)$/i.test(text(value,100));
 
-function adFromContext(contextValue:unknown,explicitCtwa=false):IncomingWhatsAppMessage['ad']{
+function adFromContext(contextValue:unknown,explicitCtwa=false,creativeNode?:RecordValue):IncomingWhatsAppMessage['ad']{
   const context=object(contextValue);
   const external=object(context.externalAdReply);
   const quoted=object(context.quotedAd);
   const referral=object(context.referral);
   const details=Object.keys(external).length?external:Object.keys(referral).length?referral:context;
+  const media=details.mediaType??details.media_type??quoted.mediaType??(creativeNode?'IMAGE':undefined);
+  const mediaType=media===1||typeof media==='string'&&media.toUpperCase()==='IMAGE'?'IMAGE':media===2||typeof media==='string'&&media.toUpperCase()==='VIDEO'?'VIDEO':undefined;
+  const thumbnail=creativeThumbnail(details.thumbnail)||creativeThumbnail(details.jpegThumbnail)||creativeThumbnail(quoted.jpegThumbnail)||creativeThumbnail(creativeNode?.jpegThumbnail);
+  const thumbnailUrl=sourceURL(details.thumbnailUrl||details.thumbnail_url||details.thumbnail);
+  const imageUrl=sourceURL(details.originalImageUrl||details.original_image_url||details.imageUrl||details.image_url||(mediaType==='IMAGE'?(details.mediaUrl||details.media_url):undefined));
+  const previewUrl=sourceURL(details.adPreviewUrl||details.previewUrl);
+  const source=sourceURL(details.sourceUrl||details.source_url||details.url);
+  const autoCreative=(details.containsAutoReply===true||details.automatedGreetingMessageShown===true)&&(!!text(details.sourceId||details.source_id)||!!thumbnail||!!thumbnailUrl||!!imageUrl||!!source&&/(^|\.)((?:facebook|instagram)\.com|fb\.me)$/i.test(new URL(source).hostname));
   const strongSignal=explicitCtwa&&Object.keys(context).length>0
     ||adSource(details.sourceType)||adSource(details.source_type)
-    ||details.showAdAttribution===true||!!text(details.ctwaClid)
+    ||details.showAdAttribution===true||context.alwaysShowAdAttribution===true||autoCreative||!!text(details.ctwaClid)
     ||!!text(context.ctwaSignals)||context.ctwaPayload instanceof Uint8Array&&context.ctwaPayload.length>0
     ||!!text(context.smbClientCampaignId)||!!text(context.smbServerCampaignId)
     ||adSource(context.entryPointConversionSource)||adSource(context.conversionSource)
     ||Object.keys(quoted).length>0;
   if(!strongSignal)return undefined;
   const id=text(details.sourceId||details.source_id||context.smbClientCampaignId||context.smbServerCampaignId,200);
-  const title=text(details.title||details.headline||quoted.caption||quoted.advertiserName,300);
-  const body=text(details.body||details.description||details.greetingMessageBody,2000);
-  const url=sourceURL(details.sourceUrl||details.source_url||details.url);
-  return {...(id?{id}:{}),...(title?{title}:{}),...(body?{body}:{}),...(url?{sourceUrl:url}:{})};
+  const title=text(details.title||details.headline||quoted.advertiserName||quoted.caption,300);
+  const descriptions=[details.body||details.description||details.greetingMessageBody,quoted.caption,creativeNode?.caption].map(value=>text(value,2000)).filter(Boolean);
+  const body=[...new Set(descriptions)].join('\n').slice(0,2000);
+  const sourceApp=text(details.sourceApp||details.source_app||context.entryPointConversionApp,100);
+  return {...(id?{id}:{}),...(title?{title}:{}),...(body?{body}:{}),...(source?{sourceUrl:source}:{}),...(previewUrl?{previewUrl}:{}),...(imageUrl?{imageUrl}:{}),...(thumbnailUrl?{thumbnailUrl}:{}),...(thumbnail?{thumbnail}:{}),...(mediaType?{mediaType}:{}),...(sourceApp?{sourceApp}:{})};
 }
 
 function automatedGreeting(contextValue:unknown,body:string){
@@ -127,7 +166,7 @@ function contentAd(content:RecordValue,depth=0,automatedBody?:string):IncomingWh
   for(const value of [content,...Object.values(content)]){
     const node=object(value);
     const context=object(node.contextInfo);
-    const ad=adFromContext(context);
+    const ad=adFromContext(context,false,node===content.imageMessage?node:undefined);
     if(ad&&(automatedBody===undefined||automatedGreeting(context,automatedBody)))return ad;
     if(automatedBody===undefined&&depth<2&&context.quotedMessage){const quoted=contentAd(object(context.quotedMessage),depth+1);if(quoted)return quoted;}
   }
@@ -173,8 +212,9 @@ export async function normalizeSocketIncomingMessage(accountId:string,value:unkn
   const content=unwrap(message.message,true);
   if(!content)return null;
   const poll=object(content.pollUpdateMessage),isPoll=!!content.pollUpdateMessage;
+  const explicitAd=isPoll?undefined:contentAd(content);
   const body=messageBody(content),hasMedia=mediaKeys.some(key=>!!content[key]);
-  if(!body&&!hasMedia&&!isPoll)return null;
+  if(!body&&!hasMedia&&!isPoll&&!explicitAd)return null;
   let from=incomingPhoneFromJid(remote)||incomingPhoneFromJid(key.remoteJidAlt);
   if(!from&&remote.endsWith('@lid')&&options.resolvePhone)from=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!from)return null;
@@ -186,8 +226,11 @@ export async function normalizeSocketIncomingMessage(accountId:string,value:unkn
     if(!selected||options.isActive&&!options.isActive())return null;
     return {accountId,messageId,from,name:displayName(from,options.contactName?.(from),message.pushName),body:selected,timestamp:timestamp(poll.senderTimestampMs)||sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia:false,choice:{messageId:providerMessageId,option:selected}};
   }
-  const explicitAd=contentAd(content);
-  if(explicitAd)rememberAd(accountId,from,explicitAd,sentAt,options.receivedAt??Date.now());
+  if(explicitAd){
+    rememberAd(accountId,from,explicitAd,sentAt,options.receivedAt??Date.now());
+    await recordAd({accountId,phone:from,ad:explicitAd,providerMessageId:`socket:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(from,options.contactName?.(from),message.pushName),sourceKind:'INCOMING'});
+  }
+  if(!body&&!hasMedia)return null;
   const ad=explicitAd||cachedAd(accountId,from);
   return {accountId,messageId,from,name:displayName(from,options.contactName?.(from),message.pushName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{})};
 }
@@ -208,44 +251,68 @@ export async function normalizeWebIncomingMessage(accountId:string,value:unknown
   let contact:RecordValue={};
   if(typeof message.getContact==='function')contact=object(await boundedLookup(()=>(message.getContact as ()=>Promise<unknown>).call(value)));
   const body=text(message.body||message.selectedButtonId||message.selectedRowId),hasMedia=message.hasMedia===true||['location','vcard','multi_vcard'].includes(text(message.type));
-  if(!body&&!hasMedia)return null;
   const explicitAd=adFromContext(raw.ctwaContext,true)||adFromContext({referral:raw.referral})||adFromContext(raw.contextInfo)||adFromContext(raw.linkPreview)||contentAd(raw);
-  if(explicitAd)rememberAd(accountId,from,explicitAd,sentAt,options.receivedAt??Date.now());
+  if(explicitAd){
+    rememberAd(accountId,from,explicitAd,sentAt,options.receivedAt??Date.now());
+    await recordAd({accountId,phone:from,ad:explicitAd,providerMessageId:identifier(rawId)||`browser:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(from,contact.name,contact.pushname,contact.verifiedName,raw.notifyName),sourceKind:'INCOMING'});
+  }
+  if(!body&&!hasMedia)return null;
   const ad=explicitAd||cachedAd(accountId,from);
   return {accountId,messageId,from,name:displayName(from,contact.name,contact.pushname,contact.verifiedName,raw.notifyName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{})};
 }
 
-export async function captureSocketAutomatedAdContext(accountId:string,value:unknown,options:IncomingOptions={}):Promise<boolean>{
+async function captureSocketAd(accountId:string,value:unknown,options:IncomingOptions,onlyAutomatic:boolean):Promise<boolean>{
   const message=object(value),key=object(message.key),remote=text(key.remoteJid,200);
-  if(!key.fromMe||message.broadcast||message.multicast||message.ignore||message.isGroupHistoryMessage||message.messageStubType||!/^\d+(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid)$/.test(remote))return false;
+  if(onlyAutomatic&&!key.fromMe||message.broadcast||message.multicast||message.ignore||message.isGroupHistoryMessage||message.messageStubType||!/^\d+(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid)$/.test(remote))return false;
   const sentAt=timestamp(message.messageTimestamp),content=unwrap(message.message);
-  if(!sentAt||!content)return false;
-  const ad=contentAd(content,0,messageBody(content));
+  const messageId=identifier(key.id);
+  if(!sentAt||!content||!messageId)return false;
+  const automated=!!contentAd(content,0,messageBody(content));
+  const ad=contentAd(content);
+  if(onlyAutomatic&&!automated)return false;
   if(!ad)return false;
   let phone=incomingPhoneFromJid(remote)||incomingPhoneFromJid(key.remoteJidAlt);
   if(!phone&&remote.endsWith('@lid')&&options.resolvePhone)phone=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!phone||options.isActive&&!options.isActive())return false;
-  return rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
+  const sourceKind=options.history?'HISTORY':key.fromMe?(automated?'AUTO_GREETING':'CARD'):'INCOMING';
+  const remembered=!options.history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
+  await recordAd({accountId,phone,ad,providerMessageId:`socket:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(phone,options.contactName?.(phone),key.fromMe?null:message.pushName),sourceKind});
+  return onlyAutomatic?remembered:true;
 }
 
-export async function captureWebAutomatedAdContext(accountId:string,value:unknown,options:IncomingOptions={}):Promise<boolean>{
+export function captureSocketAutomatedAdContext(accountId:string,value:unknown,options:IncomingOptions={}){return captureSocketAd(accountId,value,options,true);}
+export function captureSocketAdMetadata(accountId:string,value:unknown,options:IncomingOptions={}){return captureSocketAd(accountId,value,options,false);}
+
+async function captureWebAd(accountId:string,value:unknown,options:IncomingOptions,onlyAutomatic:boolean):Promise<boolean>{
   const message=object(value),raw=object(message.rawData||message._data),id=object(message.id);
-  const remote=text(message.to||id.remote,200);
-  if(!(message.fromMe||id.fromMe)||message.broadcast||message.isStatus||message.author||raw.isNewMsg===false||!/^\d+(?::\d+)?@(?:c\.us|s\.whatsapp\.net|lid)$/.test(remote))return false;
+  const fromMe=!!(message.fromMe||id.fromMe),history=options.history||raw.isNewMsg===false;
+  const remote=text(fromMe?message.to||id.remote:message.from||id.remote,200);
+  if(onlyAutomatic&&(!fromMe||history)||message.broadcast||message.isStatus||message.author||!/^\d+(?::\d+)?@(?:c\.us|s\.whatsapp\.net|lid)$/.test(remote))return false;
   if(message.latestEditSenderTimestampMs||raw.latestEditSenderTimestampMs)return false;
   const sentAt=timestamp(message.timestamp),body=text(message.body);
-  if(!sentAt)return false;
-  let ad:IncomingWhatsAppMessage['ad'];
-  for(const [context,explicit] of [[raw.ctwaContext,true],[raw.contextInfo,false],[raw.linkPreview,false]] as const){
+  const messageId=identifier(id._serialized||id.$1)||identifier(id.id);
+  if(!sentAt||!messageId)return false;
+  let ad:IncomingWhatsAppMessage['ad'],automated=false;
+  for(const [context,explicit] of [[raw.ctwaContext,true],[raw.contextInfo,false],[raw.linkPreview,false],[{referral:raw.referral},false]] as const){
     const possible=adFromContext(context,explicit);
-    if(possible&&(automatedGreeting(context,body)||automatedGreeting(raw,body))){ad=possible;break;}
+    if(possible){
+      const isAutomated=automatedGreeting(context,body)||automatedGreeting(raw,body);
+      if(!onlyAutomatic||isAutomated){ad=possible;automated=isAutomated;break;}
+    }
   }
+  if(!ad&&!onlyAutomatic){ad=contentAd(raw);automated=!!contentAd(raw,0,body);}
   if(!ad)return false;
   let phone=incomingPhoneFromJid(remote);
   if(!phone&&remote.endsWith('@lid')&&options.resolvePhone)phone=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!phone||options.isActive&&!options.isActive())return false;
-  return rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
+  const sourceKind=history?'HISTORY':fromMe?(automated?'AUTO_GREETING':'CARD'):'INCOMING';
+  const remembered=!history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
+  await recordAd({accountId,phone,ad,providerMessageId:identifier(id._serialized||id.$1)||`browser:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(phone,options.contactName?.(phone),fromMe?null:raw.notifyName),sourceKind});
+  return onlyAutomatic?remembered:true;
 }
+
+export function captureWebAutomatedAdContext(accountId:string,value:unknown,options:IncomingOptions={}){return captureWebAd(accountId,value,options,true);}
+export function captureWebAdMetadata(accountId:string,value:unknown,options:IncomingOptions={}){return captureWebAd(accountId,value,options,false);}
 
 export async function captureWebFollowupPoll(accountId:string,value:unknown,options:IncomingOptions={}):Promise<boolean>{
   const message=object(value),id=object(message.id),raw=object(message.rawData||message._data);
@@ -298,7 +365,7 @@ export function attachWebIncomingMessages(accountId:string,client:import('whatsa
     const receivedAt=Date.now();
     if(!isActive())return;
     if(message.type==='poll_creation')incoming=incoming.then(async()=>{if(isActive())await captureWebFollowupPoll(accountId,message,{receivedAt,resolvePhone,isActive});}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_poll_capture_failed',transport:'browser'}));});
-    void captureWebAutomatedAdContext(accountId,message,{receivedAt,resolvePhone,isActive}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'browser'}));});
+    void captureWebAdMetadata(accountId,message,{receivedAt,resolvePhone,isActive}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'browser'}));});
   });
   client.on('message',message=>{
     const receivedAt=Date.now();

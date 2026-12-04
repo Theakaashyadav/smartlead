@@ -498,3 +498,29 @@ model WhatsAppFollowupMessage {
   @@index([senderId, providerMessageId])
   @@map("whatsapp_followup_messages")
 }
+
+model WhatsAppAdContext {
+  id String @id @map("_id")
+  organizationId String
+  senderId String
+  phone String
+  contactName String?
+  providerMessageId String
+  sourceTimestamp DateTime
+  receivedAt DateTime
+  encryptedAd String
+  adFingerprint String
+  sourceKind String
+  ocrStatus String @default("PENDING")
+  ocrError String?
+  processingAt DateTime?
+  processedAt DateTime?
+  expiresAt DateTime
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([senderId, phone])
+  @@index([organizationId, receivedAt])
+  @@index([ocrStatus, receivedAt])
+  @@map("whatsapp_ad_contexts")
+}

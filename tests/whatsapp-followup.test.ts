@@ -12,7 +12,7 @@ const advance=(milliseconds=1000)=>{now+=milliseconds;vi.setSystemTime(now);retu
 
 beforeEach(async()=>{
   vi.useFakeTimers({toFake:['Date']});now=start;vi.setSystemTime(now);
-  await clearTestModels(['WhatsAppFollowupIncoming','WhatsAppFollowupMessage','WhatsAppFollowupConversation','WhatsAppFollowupRule','FeedbackToken','Feedback','Followup','Message','Assignment','Lead','RuleRecipient','DistributionRule','SheetAccess','SyncLog','Sheet','Employee','AuthSession','ResetToken','User','Sender','GoogleCredential','Job','AuditLog','Setting','RateLimit']);
+  await clearTestModels(['WhatsAppAdContext','WhatsAppFollowupIncoming','WhatsAppFollowupMessage','WhatsAppFollowupConversation','WhatsAppFollowupRule','FeedbackToken','Feedback','Followup','Message','Assignment','Lead','RuleRecipient','DistributionRule','SheetAccess','SyncLog','Sheet','Employee','AuthSession','ResetToken','User','Sender','GoogleCredential','Job','AuditLog','Setting','RateLimit']);
   await db.organization.upsert({where:{id:'legacy'},create:{id:'legacy',name:'Follow-up tests'},update:{}});
 });
 afterEach(()=>{vi.restoreAllMocks();vi.unstubAllEnvs();vi.useRealTimers();});
@@ -433,6 +433,17 @@ describe('WhatsApp lead questionnaires',()=>{
     await f.dispatch('LEAD');await f.dispatch('EXECUTIVE');await f.dispatch('OWNER');
     expect(f.sent.slice(-3).map(message=>message.to)).toEqual(['+919876543219','+919876543216','+919876543217']);
     expect(await f.conversation()).toMatchObject({forwardStatus:'SUBMITTED'});
+  });
+
+  it('includes body-only creative enquiry purpose with completed answers while preserving the fallback project',async()=>{
+    const f=await fixture({adMappings:[],questions:[{id:'budget',text:'What is your budget?'}]});advance();
+    await f.incoming({ad:{id:'creative-only',title:'Instagram ad',body:'2 BHK apartments near Noida with a payment plan'}});
+    await f.dispatch('GREETING');await f.dispatch('QUESTION',undefined,0);await f.reply('70 lakh');
+    const lead=await f.outgoing('LEAD'),body=decrypt(lead.encryptedBody);
+    expect(body).toContain(`Project – *${f.config.fallbackProject}*`);
+    expect(body).toContain('Enquiry: 2 BHK apartments near Noida with a payment plan');
+    expect(body).toContain('What is your budget?\n70 lakh');
+    await f.dispatch('LEAD');expect(f.sent.at(-1)?.body).toBe(body);
   });
 
   it('does not apply a rapid earlier reply to a future question after delayed handling',async()=>{

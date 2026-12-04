@@ -1,5 +1,5 @@
 import {test,expect,type Page} from '@playwright/test';
-import type {FollowupConfig,FollowupConversation,FollowupConversationDetail,FollowupRule,FollowupState} from '../../src/lib/whatsapp-followup-shared';
+import type {FollowupConfig,FollowupConversation,FollowupConversationDetail,FollowupRule,FollowupState,WhatsAppAdContextDTO} from '../../src/lib/whatsapp-followup-shared';
 
 const accounts=[
   {id:'followup-sales',name:'Sales WhatsApp',phone:'+919876543210',status:'CONNECTED',qrCode:null,lastError:null},
@@ -17,9 +17,9 @@ function conversation(id:string,name:string,status:FollowupConversation['status'
   return {id,ruleId:'saved-flow',ruleName:'Property ad follow-up',accountId:accounts[0].id,name,phone:'+919876543215',project:'Noida Studios',status,forwardStatus:'NOT_READY',questionIndex:status==='WAITING_ANSWER'?1:0,questions:config().questions,answers:status==='WAITING_ANSWER'?[{questionId:'budget',question:'What is your budget?',answer:'Around 50 lakh',answeredAt:iso()}]:[],recipient:null,startedAt:iso(),lastInboundAt:iso(),lastOutboundAt:iso(),ad:{id:'studio-ad',title:'Noida Studio Launch',sourceUrl:'https://www.instagram.com/p/studio-ad/'},error:status==='NEEDS_REVIEW'?'WhatsApp acceptance is uncertain. Check the linked account before continuing.':null,messages:status==='NEEDS_REVIEW'?[{id:'uncertain-question',direction:'OUT',kind:'QUESTION',body:'What is your budget?',status:'UNCERTAIN',recipient:'+919876543215',createdAt:iso(),error:'Acceptance is uncertain.'}]:[{id:`${id}-inquiry`,direction:'IN',kind:'REPLY',body:'Please share more details about the studios.',status:'RECEIVED',recipient:'+919876543215',createdAt:iso(),error:null}]};
 }
 
-async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[]}={}){
-  const rules=options.rules||[],leads=options.leads||[];
-  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[]};
+async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[];contexts?:WhatsAppAdContextDTO[]}={}){
+  const rules=options.rules||[],leads=options.leads||[],contexts=options.contexts||[];
+  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[],adLists:[] as {accountId:string;page:number}[],adDetails:[] as string[],mutations:[] as string[]};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'followup-ui',name:'Follow-up workspace'},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr',account:accounts[0],accounts,sheets:[]};
   await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
   await page.route(/\/api\/simple\/contacts(?:\?.*)?$/,route=>{
@@ -31,6 +31,16 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
     const url=new URL(route.request().url()),method=route.request().method();
     const path=url.pathname.slice('/api/simple/whatsapp-followups'.length).split('/').filter(Boolean);
     const respond=(data:unknown)=>route.fulfill({json:{data}});
+    if(method!=='GET')requests.mutations.push(`${method} ${path.join('/')}`);
+    if(path[0]==='ad-contexts'&&method==='GET'){
+      if(path.length===1){
+        const accountId=url.searchParams.get('accountId')||'',page=Number(url.searchParams.get('page')||1);requests.adLists.push({accountId,page});
+        const filtered=contexts.filter(context=>!accountId||context.accountId===accountId);
+        return respond({contexts:filtered.slice((page-1)*25,page*25).map(context=>({...context,ad:{...context.ad,thumbnail:undefined}})),total:filtered.length,page,pageSize:25});
+      }
+      requests.adDetails.push(path[1]);const context=contexts.find(context=>context.id===path[1]);if(context)return respond(context);
+      return route.fulfill({status:404,json:{error:{message:'Ad enquiry not found'}}});
+    }
     if(!path.length&&method==='GET'){
       const filtered=leads.filter(lead=>(!url.searchParams.get('ruleId')||lead.ruleId===url.searchParams.get('ruleId'))&&(!url.searchParams.get('status')||lead.status===url.searchParams.get('status')));
       return respond({rules,conversations:filtered,total:filtered.length,page:1,pageSize:25,summary:{total:leads.length,waiting:leads.filter(lead=>['ASKING','WAITING_ANSWER'].includes(lead.status)).length,completed:leads.filter(lead=>lead.status==='COMPLETED').length,needsReview:leads.filter(lead=>lead.status==='NEEDS_REVIEW').length}} satisfies FollowupState);
@@ -67,7 +77,7 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
     return route.fulfill({status:404,json:{error:{message:'Unexpected follow-up test request'}}});
   });
   const login=await page.request.post('/api/auth/login',{data:{phone:'9876543210',pin:'2468'}});expect(login.ok()).toBe(true);
-  return {rules,leads,requests};
+  return {rules,leads,contexts,requests};
 }
 
 test('creates an ad-only flow with ordered questions, account-scoped recipients, and explicit activation',async({page})=>{
@@ -210,6 +220,37 @@ test('an open editor cannot restore Test mode after another tab turns it off',as
   expect(f.requests.updated[0]).not.toHaveProperty('testMode');expect(f.rules[0].testMode).toBe(false);
   await expect(page.getByRole('switch',{name:'Test mode',exact:true})).toHaveAttribute('aria-checked','false');expect(f.requests.enabled).toEqual([]);
   await other.close();
+});
+
+test('shows captured ad creative and purpose with account filters while follow-ups stay paused',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  const thumbnail=await page.evaluate(()=>{
+    const canvas=document.createElement('canvas');canvas.width=600;canvas.height=260;const ctx=canvas.getContext('2d')!;
+    ctx.fillStyle='#155743';ctx.fillRect(0,0,600,260);ctx.fillStyle='#fff';ctx.font='bold 34px sans-serif';ctx.fillText('RIVERSIDE HOMES',35,70);ctx.font='26px sans-serif';ctx.fillText('3 BHK apartments in Noida',35,125);ctx.fillStyle='#d5efbc';ctx.fillText('Book a site visit',35,200);return canvas.toDataURL('image/png');
+  });
+  const captured:WhatsAppAdContextDTO={id:'creative-0777',accountId:accounts[0].id,phone:'+919876540777',name:'Yash Creative Test',ad:{id:'instagram-0777',thumbnail,creativeText:'RIVERSIDE HOMES\n3 BHK apartments in Noida\nBook a site visit',purpose:'Riverside Homes · 3 BHK apartments in Noida',purposeSource:'IMAGE_TEXT',sourceApp:'Instagram',mediaType:'IMAGE',sourceUrl:'https://www.instagram.com/p/creative-0777/',previewUrl:'https://www.facebook.com/ads/creative-0777',imageUrl:'https://images.example.test/creative-0777.png'},purpose:'Riverside Homes · 3 BHK apartments in Noida',status:'DONE',sourceKind:'LIVE_MESSAGE',sourceTimestamp:iso(),receivedAt:iso(),processedAt:iso(),expiresAt:new Date(Date.now()+86_400_000).toISOString(),error:null};
+  const missing:WhatsAppAdContextDTO={...captured,id:'creative-no-purpose',accountId:accounts[1].id,phone:'+919876540778',name:'Branch Creative Test',ad:{thumbnail:'data:image/svg+xml;base64,PHN2Zy8+',sourceUrl:'javascript:alert(1)',previewUrl:'https://user:secret@example.test/private-ad',imageUrl:'data:text/html,unsafe'},purpose:null,status:'UNAVAILABLE',sourceKind:'CHAT_HISTORY',processedAt:null,error:'The ad reference did not include a readable image or ad description.'};
+  const lead=conversation('creative-lead','Yash Creative Test','PAUSED');lead.ad=captured.ad;lead.purpose=captured.purpose;
+  const f=await workspace(page,{rules:[rule()],leads:[lead],contexts:[captured,missing]});const externalImageRequests:string[]=[];
+  page.on('request',request=>{if(request.url().includes('images.example.test'))externalImageRequests.push(request.url());});
+  await page.goto('/whatsapp-followups');await expect(page.getByRole('switch',{name:'Test mode',exact:true})).toHaveAttribute('aria-checked','false');
+  await page.getByRole('button',{name:'Ad enquiries',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Captured ad enquiries',exact:true})).toBeVisible();await expect(page.getByText('Captures are visible even when follow-ups and Test mode are off.',{exact:false})).toBeVisible();
+  const salesCard=page.getByRole('article').filter({hasText:'Yash Creative Test'});await expect(salesCard).toContainText('Text extraction complete');await expect(salesCard).toContainText(captured.purpose!);await expect(salesCard).toContainText('From: Text read from creative');
+  await expect(page.locator('.wf-ad-enquiries img')).toHaveCount(0);expect(f.requests.adLists[0]).toEqual({accountId:'',page:1});
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await page.screenshot({path:test.info().outputPath('followup-ad-enquiries-mobile.png'),fullPage:true});
+  await salesCard.getByRole('button',{name:'View creative',exact:true}).click();let dialog=page.getByRole('dialog');
+  await expect(dialog.getByRole('img',{name:'Captured ad creative',exact:true})).toHaveAttribute('src',thumbnail);await expect(dialog.locator('.wf-purpose')).toContainText(captured.purpose!);await expect(dialog.locator('.wf-purpose')).toContainText('Identified from: Text read from creative');await expect(dialog.locator('.wf-purpose blockquote')).toContainText('3 BHK apartments in Noida');
+  await expect(dialog.getByRole('link',{name:'View original ad',exact:true})).toHaveAttribute('href',captured.ad.sourceUrl!);await expect(dialog.getByRole('link',{name:'Open creative image',exact:true})).toHaveAttribute('href',captured.ad.imageUrl!);
+  await dialog.locator('.wf-creative').scrollIntoViewIfNeeded();expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await page.screenshot({path:test.info().outputPath('followup-ad-creative-mobile.png'),fullPage:true});
+  await dialog.getByRole('button',{name:'Close dialog',exact:true}).click();
+  await page.getByRole('combobox',{name:'Filter ad enquiries by WhatsApp account',exact:true}).selectOption(accounts[1].id);await expect(page.getByRole('article')).toHaveCount(1);await expect(page.getByRole('article')).toContainText('Branch Creative Test');await expect(page.getByRole('article')).toContainText('Purpose not identified');
+  expect(f.requests.adLists).toContainEqual({accountId:accounts[1].id,page:1});await page.getByRole('button',{name:'View creative',exact:true}).click();dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('Purpose not identified');await expect(dialog).toContainText('Text extraction unavailable');await expect(dialog).not.toContainText('Noida Studios');await expect(dialog.locator('img')).toHaveCount(0);await expect(dialog.getByRole('link')).toHaveCount(0);
+  await dialog.getByRole('button',{name:'Close dialog',exact:true}).click();await page.getByRole('button',{name:/Incoming leads/}).click();await page.getByRole('button',{name:'View lead',exact:true}).click();dialog=page.getByRole('dialog');
+  await expect(dialog.getByRole('region',{name:'Original ad',exact:true})).toContainText(captured.purpose!);await expect(dialog.getByRole('img',{name:'Captured ad creative',exact:true})).toHaveAttribute('src',thumbnail);await expect(dialog).toContainText('Questions and answers');
+  await dialog.getByRole('button',{name:'Close dialog',exact:true}).click();await page.getByRole('button',{name:/Follow-up flows/}).click();await expect(page.getByRole('article').getByText('Paused',{exact:true})).toBeVisible();await expect(page.getByRole('switch',{name:'Test mode',exact:true})).toHaveAttribute('aria-checked','false');
+  expect(f.requests.adDetails).toEqual(expect.arrayContaining([captured.id,missing.id]));expect(f.requests.mutations).toEqual([]);expect(externalImageRequests).toEqual([]);
 });
 
 test('shows answers and ad context, permits manual pause, and never offers resume for an opted-out lead',async({page})=>{

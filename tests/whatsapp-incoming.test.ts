@@ -1,11 +1,12 @@
 import {EventEmitter} from 'node:events';
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 
-const received=vi.hoisted(()=>({capture:vi.fn(),guard:vi.fn(),make:vi.fn(),instances:[] as any[]}));
+const received=vi.hoisted(()=>({capture:vi.fn(),recordAd:vi.fn(),guard:vi.fn(),make:vi.fn(),instances:[] as any[]}));
 vi.mock('@/lib/whatsapp-followup',()=>({receiveFollowupMessage:received.capture,assertFollowupSubmission:received.guard}));
+vi.mock('@/lib/whatsapp-ad-context',()=>({recordWhatsAppAdContext:received.recordAd}));
 vi.mock('baileys',async original=>({...await original<typeof import('baileys')>(),default:received.make,fetchLatestWaWebVersion:vi.fn(async()=>({version:[2,3000,1056942037],isLatest:true}))}));
 
-import {incomingPhoneFromJid,normalizeSocketIncomingMessage,normalizeWebIncomingMessage,normalizeWebPollVote,captureWebFollowupPoll,attachWebIncomingMessages,captureSocketAutomatedAdContext,captureWebAutomatedAdContext,clearIncomingAdContext,persistIncomingMessage} from '@/lib/whatsapp-incoming';
+import {incomingPhoneFromJid,normalizeSocketIncomingMessage,normalizeWebIncomingMessage,normalizeWebPollVote,captureWebFollowupPoll,attachWebIncomingMessages,captureSocketAutomatedAdContext,captureWebAutomatedAdContext,captureSocketAdMetadata,captureWebAdMetadata,clearIncomingAdContext,persistIncomingMessage} from '@/lib/whatsapp-incoming';
 import {SocketWhatsAppProvider,closeSocketWhatsApp} from '@/lib/whatsapp-socket';
 import {db} from '@/lib/db';
 import {decrypt,encrypt} from '@/lib/security';
@@ -18,8 +19,9 @@ const now=()=>Math.floor(Date.now()/1000);
 const socketMessage=(overrides:Record<string,unknown>={})=>({key:{id:'incoming-one',remoteJid:'919876543211@s.whatsapp.net',fromMe:false},messageTimestamp:now(),pushName:'Yash Patne',message:{conversation:'Hello! Can I get more info on this?'},...overrides});
 const webMessage=(overrides:Record<string,unknown>={})=>({id:{id:'incoming-one',_serialized:'false_919876543211@c.us_incoming-one',fromMe:false},from:'919876543211@c.us',timestamp:now(),type:'chat',body:'Hello',rawData:{isNewMsg:true,notifyName:'Yash Patne'},...overrides});
 const automatedAd=(phone='919876543211@s.whatsapp.net',extra:Record<string,unknown>={})=>socketMessage({key:{id:'meta-greeting',remoteJid:phone,fromMe:true},pushName:'The business name',message:{extendedTextMessage:{text:'Welcome! Please fill out the form below.',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'ad-home-1',title:'Meadows Apartments',containsAutoReply:true,...extra}}}}});
+const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
 
-beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);received.guard.mockReset().mockResolvedValue(undefined);});
+beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);received.recordAd.mockReset().mockResolvedValue(undefined);received.guard.mockReset().mockResolvedValue(undefined);});
 afterEach(async()=>{await closeSocketWhatsApp();clearIncomingAdContext();vi.useRealTimers();vi.unstubAllEnvs();vi.restoreAllMocks();});
 afterAll(()=>db.$disconnect());
 
@@ -114,6 +116,68 @@ describe('browser and native poll choices',()=>{
 });
 
 describe('live incoming WhatsApp normalization',()=>{
+  it('captures the actual image creative and preview from an automated ad card with no external source link',async()=>{
+    const card=automatedAd(undefined,{sourceType:undefined,sourceId:'creative-42',sourceApp:'instagram',automatedGreetingMessageShown:true,mediaType:1,originalImageUrl:'https://scontent.example/creative.jpg',thumbnailUrl:'https://mmg.example/preview.png',adPreviewUrl:'https://www.instagram.com/ad/creative-42',thumbnail:png});
+    expect(await captureSocketAdMetadata('sales',card)).toBe(true);
+    expect(received.recordAd).toHaveBeenCalledWith(expect.objectContaining({accountId:'sales',phone:'+919876543211',sourceKind:'AUTO_GREETING',providerMessageId:'socket:sales:meta-greeting',ad:expect.objectContaining({id:'creative-42',mediaType:'IMAGE',sourceApp:'instagram',imageUrl:'https://scontent.example/creative.jpg',previewUrl:'https://www.instagram.com/ad/creative-42',thumbnailUrl:'https://mmg.example/preview.png',thumbnail:`data:image/png;base64,${png.toString('base64')}`})}));
+    expect(received.recordAd.mock.calls[0][0].ad.sourceUrl).toBeUndefined();
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad?.id).toBe('creative-42');
+    expect(received.capture).not.toHaveBeenCalled();
+  });
+
+  it('retains quoted-ad advertiser and caption, and uses image-message pixels only with explicit ad context',async()=>{
+    const ad=await normalizeSocketIncomingMessage('sales',socketMessage({message:{imageMessage:{caption:'Sector 150 project enquiries',jpegThumbnail:png,contextInfo:{quotedAd:{advertiserName:'North Homes',caption:'3 BHK luxury apartments',mediaType:1}}}}}));
+    expect(ad?.ad).toMatchObject({title:'North Homes',body:'3 BHK luxury apartments\nSector 150 project enquiries',mediaType:'IMAGE',thumbnail:`data:image/png;base64,${png.toString('base64')}`});
+    expect(received.recordAd).toHaveBeenCalledWith(expect.objectContaining({sourceKind:'INCOMING',name:'Yash Patne'}));
+    clearIncomingAdContext();
+    const ordinary=await normalizeSocketIncomingMessage('sales',socketMessage({message:{imageMessage:{caption:'A normal shared image',jpegThumbnail:png}}}));
+    expect(ordinary?.ad).toBeUndefined();
+    const preview=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'See this',contextInfo:{externalAdReply:{title:'Normal website',thumbnail:png,thumbnailUrl:'https://example.com/image.png',sourceUrl:'https://example.com/page'}}}}}));
+    expect(preview?.ad).toBeUndefined();
+  });
+
+  it('bounds raster thumbnails, rejects SVG or unsafe links, and never uses a video URL as an image',async()=>{
+    const atLimit=Buffer.alloc(128*1024);png.copy(atLimit,0,0,8);
+    const values=[png,new Uint8Array(png),[...png],{type:'Buffer',data:[...png]},Object.fromEntries([...png].map((byte,index)=>[String(index),byte])),png.toString('base64'),`data:image/png;base64,${png.toString('base64')}`,atLimit];
+    for(const thumbnail of values){clearIncomingAdContext();const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Interested',contextInfo:{externalAdReply:{sourceType:'ad',thumbnail}}}}}));expect(event?.ad?.thumbnail).toMatch(/^data:image\/png;base64,/);}
+    for(const thumbnail of [Buffer.alloc(128*1024+1),Buffer.from('<svg><script/></svg>'),`data:image/svg+xml;base64,${png.toString('base64')}`,'data:image/png;base64,%%%%']){clearIncomingAdContext();const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Interested',contextInfo:{externalAdReply:{sourceType:'ad',thumbnail}}}}}));expect(event?.ad?.thumbnail).toBeUndefined();}
+    clearIncomingAdContext();
+    const video=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Interested',contextInfo:{externalAdReply:{sourceType:'ad',mediaType:2,mediaUrl:'https://example.com/ad.mp4',originalImageUrl:'https://name:secret@example.com/image.jpg',thumbnailUrl:'https://example.com/unsafe.svg',adPreviewUrl:'javascript:alert(1)'}}}}}));
+    expect(video?.ad).toEqual({mediaType:'VIDEO'});
+  });
+
+  it('persists manual and historical ad metadata without making later ordinary chats eligible as ad inquiries',async()=>{
+    const manual=automatedAd(undefined,{containsAutoReply:false,thumbnail:png});
+    expect(await captureSocketAdMetadata('sales',manual)).toBe(true);
+    expect(received.recordAd.mock.lastCall?.[0]).toMatchObject({sourceKind:'CARD'});
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+    expect(await captureSocketAdMetadata('sales',automatedAd(undefined,{thumbnail:png}),{history:true})).toBe(true);
+    expect(received.recordAd.mock.lastCall?.[0]).toMatchObject({sourceKind:'HISTORY'});
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+    expect((await normalizeSocketIncomingMessage('another-account',socketMessage()))?.ad).toBeUndefined();
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage({key:{id:'different-phone',remoteJid:'919876543212@s.whatsapp.net'}})))?.ad).toBeUndefined();
+    expect(received.capture).not.toHaveBeenCalled();
+  });
+
+  it('captures browser image-only CTWA cards and keeps recovered history metadata separate from automatic starts',async()=>{
+    const card=webMessage({fromMe:true,to:'919876543211@c.us',id:{id:'browser-card',fromMe:true},rawData:{isNewMsg:true,ctwaContext:{sourceId:'browser-creative',automatedGreetingMessageShown:true,title:'North Homes',mediaType:'IMAGE',mediaUrl:'https://example.com/creative.jpg',thumbnail:png.toString('base64')}}});
+    expect(await captureWebAdMetadata('browser-sales',card)).toBe(true);
+    expect(received.recordAd.mock.lastCall?.[0]).toMatchObject({sourceKind:'AUTO_GREETING',ad:{imageUrl:'https://example.com/creative.jpg',thumbnail:`data:image/png;base64,${png.toString('base64')}`}});
+    clearIncomingAdContext();
+    expect(await captureWebAdMetadata('browser-sales',{...card,rawData:{...card.rawData,isNewMsg:false}})).toBe(true);
+    expect(received.recordAd.mock.lastCall?.[0]).toMatchObject({sourceKind:'HISTORY'});
+    expect((await normalizeWebIncomingMessage('browser-sales',webMessage()))?.ad).toBeUndefined();
+    expect(received.capture).not.toHaveBeenCalled();
+  });
+
+  it('isolates a metadata persistence failure from a valid incoming inquiry and omits raw error text from logs',async()=>{
+    received.recordAd.mockRejectedValueOnce(new Error('private-referral-secret'));
+    const log=vi.spyOn(console,'error').mockImplementation(()=>{});
+    const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Please share details',contextInfo:{alwaysShowAdAttribution:true,externalAdReply:{thumbnail:png}}}}}));
+    expect(event?.ad?.thumbnail).toBeDefined();await persistIncomingMessage(event!,()=>true);
+    expect(received.capture).toHaveBeenCalledOnce();expect(JSON.stringify(log.mock.calls)).not.toContain('private-referral-secret');
+  });
+
   it('extracts a click-to-WhatsApp inquiry with the contact name, ad context and synchronous arrival time',async()=>{
     const receivedAt=Date.now()-20;
     const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'More details, please',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'123456',title:'Noida Residences',body:'Book your visit',sourceUrl:'https://www.instagram.com/p/advertisement/'}}}}}),{receivedAt,contactName:()=> 'Saved customer'});
@@ -258,6 +322,17 @@ describe('live incoming WhatsApp normalization',()=>{
 });
 
 describe('incoming transport handoff',()=>{
+  it('records a late automatic creative after the inquiry wait has ended without replaying the inquiry or sending anything',async()=>{
+    const client=new EventEmitter() as any;client.getContactLidAndPhone=async()=>[];
+    attachWebIncomingMessages('late-creative-account',client,()=>true);
+    client.emit('message',webMessage());
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledOnce(),{timeout:2500});
+    expect(received.capture.mock.calls[0][0].ad).toBeUndefined();
+    client.emit('message_create',webMessage({fromMe:true,to:'919876543211@c.us',id:{id:'late-own-card',fromMe:true},rawData:{isNewMsg:true,ctwaContext:{sourceId:'late-creative',automatedGreetingMessageShown:true,mediaType:1,thumbnail:png.toString('base64')}}}));
+    await vi.waitFor(()=>expect(received.recordAd).toHaveBeenCalledWith(expect.objectContaining({accountId:'late-creative-account',phone:'+919876543211',sourceKind:'AUTO_GREETING',ad:expect.objectContaining({id:'late-creative',thumbnail:`data:image/png;base64,${png.toString('base64')}`})})));
+    expect(received.capture).toHaveBeenCalledOnce();
+  });
+
   it('serializes browser arrivals independently, captures arrival before contact lookup, and fences logout',async()=>{
     const client=new EventEmitter() as EventEmitter&{getContactLidAndPhone:()=>Promise<[]>};
     client.getContactLidAndPhone=async()=>[];
@@ -321,6 +396,11 @@ describe('incoming transport handoff',()=>{
     socket.ev.emit('messages.upsert',{type:'notify',messages:[socketMessage({key:{id:'no-history-reuse',remoteJid:'919876543214@s.whatsapp.net'}})]});
     await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(4),{timeout:2000});
     expect(received.capture.mock.calls[3][0].ad).toBeUndefined();
+    expect(received.recordAd).toHaveBeenCalledWith(expect.objectContaining({accountId:sender.id,phone:'+919876543214',sourceKind:'HISTORY',ad:expect.objectContaining({id:'ad-home-1'})}));
+    socket.ev.emit('messaging-history.set',{contacts:[],lidPnMappings:[],messages:[automatedAd('919876543215@s.whatsapp.net',{thumbnail:png})]});
+    await vi.waitFor(()=>expect(received.recordAd).toHaveBeenCalledWith(expect.objectContaining({accountId:sender.id,phone:'+919876543215',sourceKind:'HISTORY',ad:expect.objectContaining({thumbnail:`data:image/png;base64,${png.toString('base64')}`})})));
+    expect(received.capture).toHaveBeenCalledTimes(4);
+    expect((await normalizeSocketIncomingMessage(sender.id,socketMessage({key:{id:'later-normal-chat',remoteJid:'919876543215@s.whatsapp.net'}})))?.ad).toBeUndefined();
     const stale=socket.ev;
     await provider.disconnect();stale.emit('messages.upsert',{type:'notify',messages:[socketMessage({key:{id:'stale',remoteJid:'919876543211@s.whatsapp.net'}})]});
     await new Promise(resolve=>setTimeout(resolve,10));expect(received.capture).toHaveBeenCalledTimes(4);

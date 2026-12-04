@@ -12,7 +12,7 @@ import { clearWhatsAppLoginData } from './whatsapp-login-data';
 import { UncertainDelivery, type SendInput, type WhatsAppProvider } from './whatsapp';
 import {reserveSocketFollowupPoll,restoredSocketFollowupPoll} from './whatsapp-followup-polls';
 import { redactSessionLogs } from './session-log-redaction';
-import { captureSocketAutomatedAdContext, clearIncomingAdContext, normalizeSocketIncomingMessage, persistIncomingMessage } from './whatsapp-incoming';
+import { captureSocketAdMetadata, clearIncomingAdContext, normalizeSocketIncomingMessage, persistIncomingMessage } from './whatsapp-incoming';
 import { assertMessageSubmission } from './message-submission';
 
 type Session = {
@@ -417,19 +417,31 @@ async function open(session: Session) {
     }
   }, true));
   socket.ev.on('lid-mapping.update', mapping => handle(async()=>{session.contactMappings.set(mapping.lid,mapping.pn);await saveContacts(session,[]);},true));
-  socket.ev.on('messaging-history.set', event => handle(async () => {
+  const captureHistoricalAdMetadata=async(messages:WAMessage[],receivedAt:number)=>{
+    const active=()=>!session.stopped&&session.socket===socket;
+    const resolvePhone=async(jid:string)=>session.contactMappings.get(jid)||await socket!.signalRepository.lidMapping.getPNForLID(jid);
+    // Inspect only metadata on messages WhatsApp already delivered. History
+    // never enters the live-inquiry handler or seeds eligibility for new leads.
+    for(let offset=0;offset<messages.length&&active();offset+=25)await Promise.allSettled(messages.slice(offset,offset+25).map(message=>captureSocketAdMetadata(session.id,message,{receivedAt,resolvePhone,isActive:active,history:true,contactName:phone=>session.contacts.get(phone)?.name})));
+  };
+  socket.ev.on('messaging-history.set', event => {
+    const receivedAt=Date.now();
     for (const mapping of event.lidPnMappings || []) if (mapping.lid.endsWith('@lid') && phoneFromJid(mapping.pn)) session.contactMappings.set(mapping.lid, mapping.pn);
-    await saveContacts(session, event.contacts); await reconcile(session, event.messages);
-  }, true));
+    void captureHistoricalAdMetadata(event.messages,receivedAt).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'socket'}));});
+    handle(async()=>{await saveContacts(session,event.contacts);await reconcile(session,event.messages);},true);
+  });
   socket.ev.on('messages.upsert', event => {
     const receivedAt=Date.now();
     handle(() => reconcile(session, event.messages), true);
-    if(event.type!=='notify')return;
+    if(event.type!=='notify'){
+      if(event.type==='append')void captureHistoricalAdMetadata(event.messages,receivedAt).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'socket'}));});
+      return;
+    }
     const active=()=>!session.stopped&&session.socket===socket;
     const resolvePhone=async(jid:string)=>session.contactMappings.get(jid)||await socket!.signalRepository.lidMapping.getPNForLID(jid);
     // Inspect the entire live batch first: WhatsApp can emit the customer's
     // message before its own Meta automated greeting carrying the creative.
-    const adContexts=Promise.all(event.messages.map(message=>captureSocketAutomatedAdContext(session.id,message,{receivedAt,resolvePhone,isActive:active})));
+    const adContexts=Promise.allSettled(event.messages.filter(message=>message.key.fromMe).map(message=>captureSocketAdMetadata(session.id,message,{receivedAt,resolvePhone,isActive:active,contactName:phone=>session.contacts.get(phone)?.name})));
     session.incoming=session.incoming.then(async()=>{
       await adContexts;
       for(const message of event.messages){

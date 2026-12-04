@@ -463,3 +463,16 @@ CREATE TABLE IF NOT EXISTS "WhatsAppFollowupMessage" (
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_conversationId_status_idx" ON "WhatsAppFollowupMessage"("conversationId","status");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_status_processingAt_idx" ON "WhatsAppFollowupMessage"("status","processingAt");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_senderId_providerMessageId_idx" ON "WhatsAppFollowupMessage"("senderId","providerMessageId");
+
+CREATE TABLE IF NOT EXISTS "WhatsAppAdContext" (
+ "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "senderId" TEXT NOT NULL,
+ "phone" TEXT NOT NULL, "contactName" TEXT, "providerMessageId" TEXT NOT NULL,
+ "sourceTimestamp" DATETIME NOT NULL, "receivedAt" DATETIME NOT NULL, "encryptedAd" TEXT NOT NULL,
+ "adFingerprint" TEXT NOT NULL, "sourceKind" TEXT NOT NULL, "ocrStatus" TEXT NOT NULL DEFAULT 'PENDING',
+ "ocrError" TEXT, "processingAt" DATETIME, "processedAt" DATETIME, "expiresAt" DATETIME NOT NULL,
+ "version" INTEGER NOT NULL DEFAULT 1, "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WhatsAppAdContext_senderId_phone_key" ON "WhatsAppAdContext"("senderId","phone");
+CREATE INDEX IF NOT EXISTS "WhatsAppAdContext_organizationId_receivedAt_idx" ON "WhatsAppAdContext"("organizationId","receivedAt");
+CREATE INDEX IF NOT EXISTS "WhatsAppAdContext_ocrStatus_receivedAt_idx" ON "WhatsAppAdContext"("ocrStatus","receivedAt");

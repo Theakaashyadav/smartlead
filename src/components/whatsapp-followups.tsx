@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, CircleAlert, Eye, ListChecks, MessageCircle, Pause, Play, Plus, RefreshCw, Send, Trash2, Users } from 'lucide-react';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
-import { FOLLOWUP_DEFAULT_COMPLETION, FOLLOWUP_DEFAULT_GREETING, FOLLOWUP_OPT_OUT_WORDS, type FollowupConfig, type FollowupConversation, type FollowupConversationDetail, type FollowupQuestion, type FollowupRule, type FollowupState } from '@/lib/whatsapp-followup-shared';
+import { FOLLOWUP_DEFAULT_COMPLETION, FOLLOWUP_DEFAULT_GREETING, FOLLOWUP_OPT_OUT_WORDS, type FollowupConfig, type FollowupConversation, type FollowupConversationDetail, type FollowupQuestion, type FollowupRule, type FollowupState, type WhatsAppAdContextDTO, type WhatsAppAdMetadata } from '@/lib/whatsapp-followup-shared';
 import { isWhatsAppGroup, type WhatsAppContact } from '@/lib/simple-shared';
 import { api, Button, Field, Modal, SearchInput, Select, dateTime } from './ui';
 import { whatsappAccountLabel, type WhatsAppAccount } from './use-whatsapp-connection';
@@ -37,7 +37,7 @@ function normalizeDestination(value:string){
 
 export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
   const [data,setData]=useState<FollowupState|null>(null);
-  const [tab,setTab]=useState<'flows'|'leads'>('flows');
+  const [tab,setTab]=useState<'flows'|'leads'|'ads'>('flows');
   const [page,setPage]=useState(1);
   const [ruleFilter,setRuleFilter]=useState('');
   const [statusFilter,setStatusFilter]=useState('');
@@ -109,7 +109,7 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
     {loadError&&<p role="alert" className="alert error">{loadError}</p>}
     {notice&&<p role="status" className="alert success">{notice}</p>}
     {!accounts.length?<div className="wf-empty"><MessageCircle size={36}/><h2>Connect a WhatsApp account first</h2><p>Link the account that receives your Meta or Instagram ad enquiries, then create its greeting and question sequence.</p><Link className="btn primary" href="/whatsapp">Connect WhatsApp<ArrowRight size={16}/></Link></div>:!data?<p className="simple-loading">Loading follow-ups…</p>:<>
-      <div className="wf-tabs"><div><Button aria-pressed={tab==='flows'} onClick={()=>setTab('flows')}>Follow-up flows<span>{data.rules.length}</span></Button><Button aria-pressed={tab==='leads'} onClick={()=>setTab('leads')}>Incoming leads<span>{data.summary.total}</span></Button></div><Button variant="ghost" busy={loading} aria-label="Refresh follow-ups" onClick={()=>{setLoading(true);void reload();}}><RefreshCw size={15}/>Refresh</Button></div>
+      <div className="wf-tabs"><div><Button aria-pressed={tab==='flows'} onClick={()=>setTab('flows')}>Follow-up flows<span>{data.rules.length}</span></Button><Button aria-pressed={tab==='leads'} onClick={()=>setTab('leads')}>Incoming leads<span>{data.summary.total}</span></Button><Button aria-pressed={tab==='ads'} onClick={()=>setTab('ads')}>Ad enquiries</Button></div>{tab!=='ads'&&<Button variant="ghost" busy={loading} aria-label="Refresh follow-ups" onClick={()=>{setLoading(true);void reload();}}><RefreshCw size={15}/>Refresh</Button>}</div>
       {tab==='flows'?data.rules.length?<>
         <div className="wf-rules">{data.rules.map(rule=>{
           const account=accounts.find(account=>account.id===rule.accountId);
@@ -128,7 +128,7 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
           </article>;
         })}</div>
         {!availableAccounts.length&&<p className="wf-note">Every linked account has a flow. <Link className="inline-link" href="/whatsapp">Add another WhatsApp account</Link> to create another flow.</p>}
-      </>:<div className="wf-empty"><ListChecks size={36}/><h2>Create your first follow-up</h2><p>Choose an account, write the greeting and questions, then select the recipients for your new leads. Saved flows stay paused until you activate them.</p><Button variant="primary" onClick={()=>setEditor('new')}><Plus size={16}/>Create follow-up</Button></div>:<>
+      </>:<div className="wf-empty"><ListChecks size={36}/><h2>Create your first follow-up</h2><p>Choose an account, write the greeting and questions, then select the recipients for your new leads. Saved flows stay paused until you activate them.</p><Button variant="primary" onClick={()=>setEditor('new')}><Plus size={16}/>Create follow-up</Button></div>:tab==='ads'?<AdEnquiries accounts={accounts}/>:<>
         <div className="wf-summary" aria-label="Lead follow-up overview"><span><strong>{data.summary.total}</strong> leads</span><span><strong>{data.summary.waiting}</strong> waiting for answers</span><span><strong>{data.summary.completed}</strong> complete</span><span><strong>{data.summary.needsReview}</strong> need review</span></div>
         <div className="wf-toolbar"><SearchInput value={search} onChange={setSearch} placeholder="Search this page by name, phone or project"/><Select aria-label="Filter leads by follow-up flow" value={ruleFilter} onChange={event=>{setRuleFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All follow-up flows</option>{data.rules.map(rule=><option key={rule.id} value={rule.id}>{rule.name}</option>)}</Select><Select aria-label="Filter leads by question status" value={statusFilter} onChange={event=>{setStatusFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All question statuses</option>{Object.entries(questionStates).map(([status,title])=><option key={status} value={status}>{title}</option>)}</Select></div>
         {!conversations.length?<div className="wf-empty"><MessageCircle size={34}/><h2>{search||ruleFilter||statusFilter?'No matching leads':'Waiting for new enquiries'}</h2><p>{search||ruleFilter||statusFilter?'Try another search or filter.':'Activate a flow, then receive an ad enquiry or send a new direct message to its account while Test mode is on.'}</p></div>:<div className="wf-lead-list">{conversations.map(conversation=><article className="wf-lead" key={conversation.id}>
@@ -346,6 +346,92 @@ function safeAdLink(value?:string){
   try{const url=new URL(value);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password?url.href:null;}catch{return null;}
 }
 
+const creativeStates:Record<WhatsAppAdContextDTO['status'],string>={PENDING:'Text extraction queued',PROCESSING:'Reading creative text',DONE:'Text extraction complete',UNAVAILABLE:'Text extraction unavailable',FAILED:'Text extraction failed'};
+const purposeSources:Record<NonNullable<WhatsAppAdMetadata['purposeSource']>,string>={MAPPING:'Project mapping',TITLE:'Ad title',DESCRIPTION:'Ad description',IMAGE_TEXT:'Text read from creative'};
+const captureSource=(value:string)=>value.replaceAll('_',' ').replaceAll('-',' ').toLowerCase();
+function safeAdThumbnail(value?:string){
+  return value&&value.length<=3_000_000&&/^data:image\/(?:jpeg|png);base64,[a-zA-Z0-9+/]+={0,2}$/.test(value)?value:null;
+}
+
+function AdCreative({ad,purpose,heading='Original ad'}:{ad:WhatsAppAdMetadata;purpose?:string|null;heading?:string}){
+  const thumbnail=safeAdThumbnail(ad.thumbnail),identifiedPurpose=purpose?.trim()||ad.purpose?.trim();
+  const evidence=ad.purposeSource==='TITLE'?ad.title:ad.purposeSource==='DESCRIPTION'?ad.body:ad.purposeSource==='IMAGE_TEXT'?ad.creativeText:null;
+  const links=[{label:'View original ad',url:safeAdLink(ad.sourceUrl)},{label:'Open ad preview',url:safeAdLink(ad.previewUrl)},{label:'Open creative image',url:safeAdLink(ad.imageUrl)},{label:'Open source thumbnail',url:safeAdLink(ad.thumbnailUrl)}].filter((link,index,all)=>link.url&&all.findIndex(item=>item.url===link.url)===index);
+  return <section className="wf-creative" aria-label={heading}>
+    <h3>{heading}</h3>
+    {thumbnail?<figure><img src={thumbnail} alt="Captured ad creative" className="wf-ad-image"/><figcaption>Thumbnail captured from WhatsApp</figcaption></figure>:<p className="wf-note">No captured thumbnail is available for this enquiry.</p>}
+    {ad.title&&<div className="wf-creative-copy"><strong>Ad title</strong><p>{ad.title}</p></div>}
+    {ad.body&&<div className="wf-creative-copy"><strong>Ad description</strong><p>{ad.body}</p></div>}
+    <div className={`wf-purpose ${identifiedPurpose?'identified':''}`}><small>Enquiry purpose</small><strong>{identifiedPurpose||'Purpose not identified'}</strong>{identifiedPurpose&&ad.purposeSource&&<span>Identified from: {purposeSources[ad.purposeSource]}</span>}{identifiedPurpose&&evidence&&<blockquote>{evidence}</blockquote>}{!identifiedPurpose&&<p>The captured ad information has not identified the project or enquiry purpose.</p>}</div>
+    {ad.creativeText&&<div className="wf-creative-copy"><strong>Text read from creative</strong><p>{ad.creativeText}</p></div>}
+    {(ad.id||ad.sourceApp||ad.mediaType)&&<div className="wf-ad-provenance">{ad.id&&<span>Ad ID: {ad.id}</span>}{ad.sourceApp&&<span>Source app: {ad.sourceApp}</span>}{ad.mediaType&&<span>Creative type: {ad.mediaType.toLowerCase()}</span>}</div>}
+    {!!links.length&&<div className="wf-ad-links">{links.map(link=><a key={link.url} className="inline-link" href={link.url!} target="_blank" rel="noreferrer noopener">{link.label}<ArrowRight size={14}/></a>)}</div>}
+  </section>;
+}
+
+function AdEnquiries({accounts}:{accounts:WhatsAppAccount[]}){
+  const [data,setData]=useState<{contexts:WhatsAppAdContextDTO[];total:number;page:number;pageSize:number}|null>(null);
+  const [accountId,setAccountId]=useState(''),[page,setPage]=useState(1),[selected,setSelected]=useState<string|null>(null);
+  const [error,setError]=useState(''),[loading,setLoading]=useState(false);
+  const generation=useRef(0),request=useRef<AbortController|null>(null);
+  const query=new URLSearchParams({page:String(page)});if(accountId)query.set('accountId',accountId);
+  const endpoint=`simple/whatsapp-followups/ad-contexts?${query}`;
+  const reload=useCallback(async()=>{
+    const version=++generation.current;request.current?.abort();const controller=new AbortController();request.current=controller;
+    try{const result=await api<{contexts:WhatsAppAdContextDTO[];total:number;page:number;pageSize:number}>(endpoint,'GET',undefined,controller.signal);if(!controller.signal.aborted&&version===generation.current){setData(result);setError('');}}
+    catch(error){if(!controller.signal.aborted&&version===generation.current)setError(message(error));}
+    finally{if(version===generation.current)setLoading(false);}
+  },[endpoint]);
+  useEffect(()=>{
+    let active=true;let timer:ReturnType<typeof setTimeout>;
+    const tick=async()=>{await reload();if(active)timer=setTimeout(tick,5000);};setData(null);setLoading(true);void tick();
+    return()=>{active=false;generation.current++;request.current?.abort();clearTimeout(timer);};
+  },[reload]);
+  return <div className="wf-ad-enquiries">
+    <div className="wf-ad-intro"><h2>Captured ad enquiries</h2><p>See the ad creative and enquiry purpose received by your WhatsApp accounts. Captures are visible even when follow-ups and Test mode are off. Viewing them does not activate replies or lead sharing.</p></div>
+    <div className="wf-toolbar"><Select aria-label="Filter ad enquiries by WhatsApp account" value={accountId} onChange={event=>{setAccountId(event.target.value);setPage(1);}}><option value="">All WhatsApp accounts</option>{accounts.map(account=><option value={account.id} key={account.id}>{whatsappAccountLabel(account)}</option>)}</Select><Button variant="ghost" busy={loading} aria-label="Refresh ad enquiries" onClick={()=>{setLoading(true);void reload();}}><RefreshCw size={15}/>Refresh ad enquiries</Button>{data&&<span className="wf-note">{data.total} captured {data.total===1?'enquiry':'enquiries'}</span>}</div>
+    {error&&<p role="alert" className="alert error">{error}</p>}
+    {!data?<p className="simple-loading">{loading?'Loading captured ad enquiries…':'Captured ad enquiries could not be loaded.'}</p>:!data.contexts.length?<div className="wf-empty"><MessageCircle size={34}/><h2>No captured ad enquiries yet</h2><p>New WhatsApp ad references appear here when they arrive. Keep the receiving account connected to capture the creative; your flow can stay paused.</p></div>:<div className="wf-ad-list">{data.contexts.map(context=>{
+      const account=accounts.find(account=>account.id===context.accountId),purpose=context.purpose||context.ad.purpose;
+      return <article className="wf-ad-card" key={context.id}>
+        <div className="wf-ad-card-top"><div><h3>{context.ad.title||'Ad creative received'}</h3><p>{context.name||context.phone}{context.name?` · ${context.phone}`:''}</p></div><span className={`wf-state ${stateClass(context.status)}`}>{creativeStates[context.status]}</span></div>
+        <div className="wf-ad-card-purpose"><small>{context.ad.purposeSource==='MAPPING'?'Mapped project / enquiry purpose':'Enquiry purpose'}</small><strong>{purpose||'Purpose not identified'}</strong>{purpose&&context.ad.purposeSource&&<span>From: {purposeSources[context.ad.purposeSource]}</span>}</div>
+        <dl className="wf-ad-card-facts"><div><dt>Receiving account</dt><dd>{account?whatsappAccountLabel(account):'Account unavailable'}</dd></div><div><dt>Captured from</dt><dd>{captureSource(context.sourceKind)}{context.ad.sourceApp?` · ${context.ad.sourceApp}`:''}</dd></div><div><dt>Received</dt><dd>{dateTime(context.receivedAt)}</dd></div></dl>
+        {context.error&&<p className="wf-ad-error">{context.error}</p>}<Button onClick={()=>setSelected(context.id)}><Eye size={14}/>View creative</Button>
+      </article>;
+    })}</div>}
+    {data&&(data.total>data.pageSize||page>1)&&<div className="wf-pagination"><span>Page {data.page} of {Math.max(1,Math.ceil(data.total/data.pageSize))}</span><div className="row"><Button disabled={page<=1||loading} onClick={()=>setPage(value=>value-1)}>Previous</Button><Button disabled={page*data.pageSize>=data.total||loading} onClick={()=>setPage(value=>value+1)}>Next</Button></div></div>}
+    {selected&&<AdContextDetail key={selected} id={selected} accounts={accounts} onClose={()=>setSelected(null)}/>}
+  </div>;
+}
+
+function AdContextDetail({id,accounts,onClose}:{id:string;accounts:WhatsAppAccount[];onClose:()=>void}){
+  const [detail,setDetail]=useState<WhatsAppAdContextDTO|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);
+  const generation=useRef(0),request=useRef<AbortController|null>(null);
+  const refresh=useCallback(async()=>{
+    const version=++generation.current;request.current?.abort();const controller=new AbortController();request.current=controller;
+    try{const result=await api<WhatsAppAdContextDTO>(`simple/whatsapp-followups/ad-contexts/${encodeURIComponent(id)}`,'GET',undefined,controller.signal);if(!controller.signal.aborted&&version===generation.current){setDetail(result);setError('');}}
+    catch(error){if(!controller.signal.aborted&&version===generation.current)setError(message(error));}
+    finally{if(version===generation.current)setLoading(false);}
+  },[id]);
+  useEffect(()=>{
+    let active=true;let timer:ReturnType<typeof setTimeout>;
+    const tick=async()=>{await refresh();if(active)timer=setTimeout(tick,5000);};setLoading(true);void tick();
+    return()=>{active=false;generation.current++;request.current?.abort();clearTimeout(timer);};
+  },[refresh]);
+  const account=accounts.find(account=>account.id===detail?.accountId);
+  return <Modal title="Ad enquiry creative" description={detail?`${detail.name||'WhatsApp enquiry'} · ${detail.phone}`:undefined} onClose={onClose}><div className="whatsapp-followups wf-detail">
+    {error&&<p role="alert" className="alert error">{error}</p>}
+    {!detail?<p className="simple-loading">{loading?'Loading captured creative…':'Creative could not be loaded.'}</p>:<>
+      <p className="wf-note">This is a captured ad reference. Opening it does not send a message or change your follow-up settings.</p>
+      <div className="wf-detail-facts"><div><small>Receiving account</small><strong>{account?whatsappAccountLabel(account):'Account unavailable'}</strong></div><div><small>Creative text status</small><strong>{creativeStates[detail.status]}</strong></div><div><small>Captured from</small><strong>{captureSource(detail.sourceKind)}</strong></div><div><small>Received</small><strong>{dateTime(detail.receivedAt)}</strong></div><div><small>Original message</small><strong>{dateTime(detail.sourceTimestamp)}</strong></div>{detail.processedAt&&<div><small>Text checked</small><strong>{dateTime(detail.processedAt)}</strong></div>}</div>
+      <AdCreative ad={detail.ad} purpose={detail.purpose} heading="Captured creative"/>
+      {detail.error&&<p role="status" className="alert info">{detail.error}</p>}
+      <Button variant="ghost" busy={loading} onClick={()=>{setLoading(true);void refresh();}}><RefreshCw size={15}/>Refresh creative</Button>
+    </>}
+  </div></Modal>;
+}
+
 function ConversationDetail({id,onClose,onChanged}:{id:string;onClose:()=>void;onChanged:()=>Promise<void>}){
   const [detail,setDetail]=useState<FollowupConversationDetail|null>(null);
   const [error,setError]=useState('');
@@ -374,13 +460,12 @@ function ConversationDetail({id,onClose,onChanged}:{id:string;onClose:()=>void;o
     try{await api(`simple/whatsapp-followups/messages/${encodeURIComponent(resolution.id)}/resolve`,'PUT',{resolution:resolution.resolution});setResolution(null);await refresh();await onChanged();}
     catch(error){setError(message(error));}finally{setBusy(false);}
   }
-  const adLink=safeAdLink(detail?.ad?.sourceUrl);
   return <Modal title={detail?.name||'Lead follow-up'} description={detail?`${detail.project} · ${detail.phone}`:undefined} onClose={busy?()=>{}:onClose}>
     <div className="whatsapp-followups wf-detail">
       {error&&<p role="alert" className="alert error">{error}</p>}
       {!detail?<p className="simple-loading">Loading lead and answers…</p>:<>
         <div className="wf-detail-facts"><div><small>Question status</small><strong>{questionStates[detail.status]}</strong></div><div><small>Lead sharing</small><strong>{sharingStates[detail.forwardStatus]}</strong></div><div><small>Follow-up flow</small><strong>{detail.ruleName}</strong></div><div><small>Recipient</small><strong>{detail.recipient?.name||'Not selected yet'}</strong></div><div><small>First enquiry</small><strong>{dateTime(detail.startedAt)}</strong></div><div><small>Latest answer</small><strong>{dateTime(detail.lastInboundAt)}</strong></div></div>
-        {detail.ad&&(detail.ad.title||detail.ad.body||adLink)&&<div className="wf-preview"><strong>Original ad</strong>{detail.ad.title&&<p>{detail.ad.title}</p>}{detail.ad.body&&<p>{detail.ad.body}</p>}{adLink&&<a className="inline-link" href={adLink} target="_blank" rel="noreferrer">View original ad<ArrowRight size={14}/></a>}</div>}
+        {detail.ad&&<AdCreative ad={detail.ad} purpose={detail.purpose}/>}
         {detail.error&&<p role="alert" className="alert error">{detail.error}</p>}
         <h3>Questions and answers</h3><div className="wf-answer-list">{detail.questions.map((question,index)=>{
           const answer=detail.answers.find(answer=>answer.questionId===question.id);

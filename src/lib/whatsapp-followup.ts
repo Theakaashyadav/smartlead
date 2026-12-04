@@ -7,6 +7,7 @@ import {requireWhatsAppWorker} from './worker-status';
 import {wakeWhatsAppWorker} from './whatsapp-worker-wake';
 import {UncertainDelivery,whatsappProvider,type WhatsAppProvider} from './whatsapp';
 import {ensureWhatsAppFollowupStorage} from './whatsapp-followup-storage';
+import {recentWhatsAppAdContext,whatsappAdContextAction,whatsappAdEvidence,enrichWhatsAppAdConversations} from './whatsapp-ad-context';
 import {FOLLOWUP_OPT_OUT_WORDS,type FollowupConfig,type FollowupRule,type FollowupConversation,type FollowupConversationDetail,type FollowupState,type FollowupAnswer,type IncomingWhatsAppMessage} from './whatsapp-followup-shared';
 export {ensureWhatsAppFollowupStorage} from './whatsapp-followup-storage';
 
@@ -54,13 +55,7 @@ const answers=(conversation:Conversation)=>(conversation.answers||[]) as unknown
 const cleanName=(name:string|null|undefined,phone:string)=>(name||'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150)||phone;
 function render(text:string,conversation:Pick<Conversation,'name'|'project'|'phone'>){return text.replaceAll('{name}',conversation.name===conversation.phone?'there':conversation.name).replaceAll('{project}',conversation.project).replaceAll('{phone}',conversation.phone);}
 function projectFor(config:FollowupConfig,ad:IncomingWhatsAppMessage['ad']){
-  const values=[ad?.id,ad?.sourceUrl,ad?.title,ad?.body].filter(Boolean).map(value=>value!.toLowerCase());
-  const mapped=config.adMappings.find(mapping=>values.some(value=>value.includes(mapping.match.toLowerCase())));
-  if(mapped)return mapped.project;
-  const title=ad?.title?.trim();
-  if(title&&!/^(?:instagram|facebook|meta)(?:\s+ad)?$|^advertisement$|^welcome\b|^thank(?:s|\s+you)\b/i.test(title))return title.slice(0,120);
-  const explicit=ad?.body?.match(/(?:^|\n)\s*project\s*[:–-]\s*([^\n]{1,120})/i)?.[1]?.trim();
-  return explicit||config.fallbackProject;
+  return ad?whatsappAdEvidence(ad,config).project||config.fallbackProject:config.fallbackProject;
 }
 const messageId=(conversationId:string,stage:string)=>hash(`whatsapp-followup:${conversationId}:${stage}`);
 async function kick(tx:Tx,message:Outgoing){
@@ -105,7 +100,10 @@ async function cancelQueued(tx:Tx,conversationId:string,onlyCustomer=false,quest
 }
 function leadBody(conversation:Conversation,config:Snapshot){
   const base=`Hello, you got a new lead\nProject – *${conversation.project}*\nName: *${conversation.name}*\nPhone: *${conversation.phone}*`;
-  return config.sendTiming==='IMMEDIATE'?base:`${base}\n\n${answers(conversation).map(answer=>`${answer.question}\n${answer.answer}`).join('\n\n')}`;
+  if(config.sendTiming==='IMMEDIATE')return base;
+  const purpose=conversation.ad?whatsappAdEvidence(conversation.ad as IncomingWhatsAppMessage['ad']&{},config).purpose:null;
+  const enquiry=purpose&&purpose.trim().toLowerCase()!==conversation.project.trim().toLowerCase()?`\nEnquiry: ${purpose}`:'';
+  return `${base}${enquiry}\n\n${answers(conversation).map(answer=>`${answer.question}\n${answer.answer}`).join('\n\n')}`;
 }
 async function queueForward(tx:Tx,conversation:Conversation){
   if(conversation.forwardStatus!=='NOT_READY')return;
@@ -162,6 +160,7 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
   await ensureWhatsAppFollowupStorage();
   const sender=await db.sender.findFirst({where:{id:event.accountId,provider:'WEB',status:{notIn:['DISCONNECTED','DISCONNECTING']}}});
   if(!sender||sender.phone===from.data)return;
+  if(!event.ad&&!event.choice){const ad=await recentWhatsAppAdContext(sender.id,from.data,event.timestamp);if(ad)event={...event,ad};}
   const incomingId=hash(`${sender.id}:${event.messageId}`);
   const observed=new Date(Math.min(event.receivedAt||Date.now(),Date.now()));
   const timestamp=new Date(event.timestamp);
@@ -197,7 +196,7 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     if(creating){
       if(!rule.enabled||!event.ad&&!testInquiry||!rule.activatedAt||event.timestamp+999<rule.activatedAt.getTime())return;
       if(await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data,status:'OPTED_OUT'},select:{id:true}}))return;
-      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(event.ad):null,config:json(config),answers:[],lastInboundAt:timestamp}});
+      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(whatsappAdEvidence(event.ad,config).ad):null,config:json(config),answers:[],lastInboundAt:timestamp,startedAt:observed}});
     }
     if(!conversation)return;
     await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
@@ -365,7 +364,8 @@ async function publicRule(rule:WhatsAppFollowupRule):Promise<FollowupRule>{
 }
 async function publicConversation(conversation:Conversation):Promise<FollowupConversation>{
   const config=snapshot(conversation.config);
-  return {id:conversation.id,ruleId:conversation.ruleId,ruleName:config.ruleName,accountId:conversation.senderId,name:conversation.name,phone:conversation.phone,project:conversation.project,status:conversation.status as FollowupConversation['status'],forwardStatus:conversation.forwardStatus as FollowupConversation['forwardStatus'],questionIndex:conversation.questionIndex,questions:config.questions,answers:answers(conversation),recipient:conversation.recipient as {name:string;phone:string}|null,startedAt:conversation.startedAt.toISOString(),lastInboundAt:conversation.lastInboundAt.toISOString(),lastOutboundAt:conversation.lastOutboundAt?.toISOString()||null,ad:conversation.ad as IncomingWhatsAppMessage['ad'],error:conversation.error};
+  const ad=conversation.ad?whatsappAdEvidence(conversation.ad as IncomingWhatsAppMessage['ad']&{},config).ad:undefined;
+  return {id:conversation.id,ruleId:conversation.ruleId,ruleName:config.ruleName,accountId:conversation.senderId,name:conversation.name,phone:conversation.phone,project:conversation.project,status:conversation.status as FollowupConversation['status'],forwardStatus:conversation.forwardStatus as FollowupConversation['forwardStatus'],questionIndex:conversation.questionIndex,questions:config.questions,answers:answers(conversation),recipient:conversation.recipient as {name:string;phone:string}|null,startedAt:conversation.startedAt.toISOString(),lastInboundAt:conversation.lastInboundAt.toISOString(),lastOutboundAt:conversation.lastOutboundAt?.toISOString()||null,ad,purpose:ad?.purpose||null,error:conversation.error};
 }
 async function conversationFor(id:string,organizationId:string){
   const conversation=await db.whatsAppFollowupConversation.findFirst({where:{id,organizationId}});
@@ -376,6 +376,7 @@ export async function whatsappFollowupAction(path:string[],method:string,request
   if(user.role!=='SUPER_ADMIN')throw new AppError(403,'Sign in with the administrator account to manage WhatsApp follow-ups.');
   await ensureWhatsAppFollowupStorage();
   const organizationId=user.organizationId;
+  if(path[0]==='ad-contexts'&&method==='GET')return whatsappAdContextAction(path,request,organizationId);
   const input=async()=>{if(Number(request.headers.get('content-length')||0)>100000)throw new AppError(413,'Request is too large.');return request.json();};
   if(!path.length&&method==='GET'){
     const params=new URL(request.url).searchParams;
@@ -421,7 +422,9 @@ export async function whatsappFollowupAction(path:string[],method:string,request
     await audit(user.id,enabled?'ACTIVATE_WHATSAPP_FOLLOWUP':'PAUSE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);wakeWhatsAppWorker();return publicRule(updated);
   }
   if(path[0]==='conversations'&&path.length===2&&method==='GET'){
-    const conversation=await conversationFor(path[1],organizationId);
+    let conversation=await conversationFor(path[1],organizationId);
+    const adContext=await db.whatsAppAdContext.findFirst({where:{organizationId,senderId:conversation.senderId,phone:conversation.phone,expiresAt:{gt:new Date()}}});
+    if(adContext){await enrichWhatsAppAdConversations(adContext);conversation=await conversationFor(path[1],organizationId);}
     const [incoming,outgoing]=await Promise.all([db.whatsAppFollowupIncoming.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{receivedAt:'desc'},take:100}),db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{createdAt:'desc'},take:100})]);
     return {...await publicConversation(conversation),messages:[...incoming.map(m=>({id:m.id,direction:'IN' as const,kind:m.hasMedia&&!decrypt(m.encryptedBody)?'MEDIA':'REPLY',body:decrypt(m.encryptedBody)||'[Media reply received]',status:'RECEIVED',recipient:conversation.phone,createdAt:m.receivedAt.toISOString(),error:null})),...outgoing.map(m=>({id:m.id,direction:'OUT' as const,kind:m.kind,body:activityBody(m),status:m.status,recipient:m.recipient,createdAt:m.createdAt.toISOString(),error:m.error,manuallyConfirmed:m.manualResolution==='SENT'}))].sort((a,b)=>a.createdAt.localeCompare(b.createdAt))} satisfies FollowupConversationDetail;
   }
