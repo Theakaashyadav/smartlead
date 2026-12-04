@@ -197,7 +197,7 @@ describe('separate organisation accounts',()=>{
     const sheets=vi.spyOn(db.sheet,'findMany'),messages=vi.spyOn(db.message,'groupBy');
     const response=await request('simple/whatsapp/status');
     expect(response.status).toBe(200);expect(response.headers.get('cache-control')).toBe('no-store');
-    expect((await response.json()).data).toEqual({account:{id:f.senderA.id,phone:null,status:'WAITING_QR',qrCode:'fresh-one-qr',lastError:null},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr'});
+    expect((await response.json()).data).toEqual({accounts:[{id:f.senderA.id,name:f.senderA.name,phone:null,status:'WAITING_QR',qrCode:'fresh-one-qr',lastError:null}],account:{id:f.senderA.id,name:f.senderA.name,phone:null,status:'WAITING_QR',qrCode:'fresh-one-qr',lastError:null},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr'});
     expect(sheets).not.toHaveBeenCalled();expect(messages).not.toHaveBeenCalled();
   });
   it('allows offline logout through the management API and blocks login until its reset completes',async()=>{

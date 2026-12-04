@@ -210,6 +210,34 @@
 :is(.simple-app, .simple-login) .alert.info { border-color: #d7e5f0; background: #f0f6fc; color: #6383a0; }
 :is(.simple-app, .simple-login) .alert.success { border-color: #d5ebdf; background: #edf9f2; color: #348464; }
 
+.simple-accounts-heading { display: flex; justify-content: space-between; align-items: center; gap: 18px; margin: -10px 0 22px; }
+.simple-accounts-heading > p { color: #8093a5; line-height: 1.7; }
+.simple-accounts-heading > .btn { flex-shrink: 0; }
+.simple-account-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; margin-bottom: 24px; }
+.simple-account-card { display: flex; align-items: center; gap: 12px; padding: 18px; min-width: 0; text-align: left; border: 1px solid #dfe7ef; border-radius: 14px; background: #fff; color: #527084; cursor: pointer; }
+.simple-account-card[aria-pressed=true] { border-color: #16846e; background: #eff8f3; box-shadow: 0 0 0 1px #16846e; }
+.simple-account-card > svg { flex-shrink: 0; color: #16846e; }
+.simple-account-card > span:first-of-type { display: grid; gap: 6px; min-width: 0; }
+.simple-account-card strong { font-size: 13px; overflow-wrap: anywhere; }
+.simple-account-card small { font-size: 11px; color: #8093a5; overflow-wrap: anywhere; }
+.simple-account-status { margin-left: auto; font-size: 10px; color: #8492a3; text-transform: capitalize; }
+.simple-account-status.connected { color: #16846e; }
+.simple-app .simple-whatsapp-panel > .simple-account-label { font-weight: 600; color: #496c7b; overflow-wrap: anywhere; }
+.simple-sheet-account { display: flex; align-items: center; gap: 10px; margin: 16px 0; padding: 13px 0; border-top: 1px solid #edf1f6; border-bottom: 1px solid #edf1f6; }
+.simple-sheet-account > svg { flex-shrink: 0; color: #16846e; }
+.simple-sheet-account > span { display: grid; gap: 5px; min-width: 0; flex: 1; }
+.simple-sheet-account strong { font-size: 12px; color: #455d74; overflow-wrap: anywhere; }
+.simple-sheet-account small { font-size: 11px; color: #8093a5; }
+.simple-sheet-account > .btn { flex-shrink: 0; }
+.simple-sender-choice { margin-bottom: 22px; }
+@media (max-width: 700px) {
+  .simple-accounts-heading { align-items: flex-start; flex-direction: column; margin-top: 0; }
+  .simple-account-card { padding: 15px; }
+  .simple-sheet-account { flex-wrap: wrap; }
+  .simple-sheet-account > span { flex-basis: calc(100% - 35px); }
+  .simple-sheet-account > .btn { margin-left: 27px; }
+}
+
 /* Decorative connection illustration shared by the dashboard and sign-in screen. */
 .connection-art { position: relative; width: 330px; height: 270px; pointer-events: none; user-select: none; }
 .connection-art-orbit { position: absolute; top: 50%; left: 50%; width: 230px; height: 230px; border: 1px solid #a5ead21c; border-radius: 50%; transform: translate(-50%, -50%) rotate(-25deg); }

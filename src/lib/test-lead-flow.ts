@@ -7,6 +7,7 @@ import { requiredWhatsappDestinationSchema } from './validation';
 import { requireWhatsAppWorker, workerHeartbeatFresh, workerOfflineMessage } from './worker-status';
 import { UncertainDelivery, whatsappProvider, type WhatsAppProvider } from './whatsapp';
 import { leadSentNotificationMessage } from './simple-shared';
+import { selectedSimpleSender } from './simple-accounts';
 
 export type TestLeadFlowStage = {
   status:'WAITING'|'PROCESSING'|'SUBMITTED'|'FAILED'|'UNCERTAIN';
@@ -28,6 +29,7 @@ export type TestLeadFlow = {
 type StoredFlow=Omit<TestLeadFlow,'workerMessage'>&{senderId:string;payloadHash:string;claimToken?:string;claimedAt?:string};
 const schema=z.object({
   requestId:z.uuid(),
+  senderId:z.string().trim().min(1).max(200).optional(),
   recipients:z.array(z.object({name:z.string().trim().min(1).max(100).transform(value=>value.replace(/[\r\n]+/g,' ')),phone:requiredWhatsappDestinationSchema})).min(1,'Choose at least one test recipient.').max(10,'Choose up to 10 test recipients.'),
   executiveNotificationPhone:requiredWhatsappDestinationSchema,
   notificationPhone:requiredWhatsappDestinationSchema,
@@ -61,7 +63,7 @@ export async function createTestLeadFlow(organizationId:string,input:unknown){
     if(run.payloadHash!==payloadHash)throw new AppError(409,'This test has already started with different recipients. Start a new test to change them.');
     return publicFlow(run);
   }
-  const sender=await db.sender.findFirst({where:{organizationId,provider:'WEB'},orderBy:{createdAt:'asc'}});
+  const sender=await selectedSimpleSender(organizationId,data.senderId);
   if(sender?.status!=='CONNECTED')throw new AppError(409,'Connect WhatsApp before sending a test lead.','DISCONNECTED');
   if(!isDemo())await requireWhatsAppWorker();
   const now=new Date().toISOString();

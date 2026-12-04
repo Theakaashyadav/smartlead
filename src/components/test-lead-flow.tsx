@@ -6,7 +6,8 @@ import { ArrowLeft, ArrowRight, Check, Circle, LoaderCircle, MessageCircle, Plus
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import type { TestLeadFlow as TestFlow } from '@/lib/test-lead-flow';
 import { isWhatsAppGroup, whatsappDestinationLabel, type WhatsAppContact } from '@/lib/simple-shared';
-import { api, Button, Modal } from './ui';
+import { api, Button, Field, Modal, Select } from './ui';
+import { whatsappAccountLabel, type WhatsAppAccount } from './use-whatsapp-connection';
 import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
 import { WhatsAppContactFilters, whatsAppContactOptions, type WhatsAppContactFilter } from './whatsapp-contact-options';
 
@@ -14,12 +15,20 @@ type Step='recipients'|'executive'|'owner'|'progress';
 type Draft={requestId:string;step:Step;recipients:WhatsAppContact[];executiveNotificationPhone:string;notificationPhone:string;run:TestFlow|null;watchId:string|null;savedAt:number};
 const errorMessage=(error:unknown)=>error instanceof Error?error.message:'Please try again.';
 const terminal=(run:TestFlow|null)=>!!run&&['COMPLETED','FAILED','UNCERTAIN'].includes(run.status);
-const storageKey=(organizationId:string)=>`smartlead:test-flow:${organizationId}`;
+const storageKey=(organizationId:string,senderId?:string)=>`smartlead:test-flow:${organizationId}${senderId?`:${senderId}`:''}`;
 const newDraft=():Draft=>({requestId:crypto.randomUUID(),step:'recipients',recipients:[],executiveNotificationPhone:'',notificationPhone:'',run:null,watchId:null,savedAt:Date.now()});
-function restoreDraft(organizationId:string):Draft{
+function restoreDraft(organizationId:string,senderId?:string,allowLegacyDraft=false):Draft{
   try{
-    const value=JSON.parse(sessionStorage.getItem(storageKey(organizationId))||'null') as Draft|null;
-    if(value&&typeof value.requestId==='string'&&Array.isArray(value.recipients)&&Date.now()-value.savedAt<86400000)return value;
+    const key=storageKey(organizationId,senderId);
+    const current=sessionStorage.getItem(key);
+    const legacy=senderId&&allowLegacyDraft&&!current?sessionStorage.getItem(storageKey(organizationId)):null;
+    const value=JSON.parse(current||legacy||'null') as Draft|null;
+    if(value&&typeof value.requestId==='string'&&Array.isArray(value.recipients)&&Date.now()-value.savedAt<86400000){
+      // Before multiple accounts, drafts belonged to the first WhatsApp account.
+      // Keep their durable request/progress identity when adopting scoped keys.
+      if(legacy)try{sessionStorage.setItem(key,legacy);sessionStorage.removeItem(storageKey(organizationId));}catch{}
+      return value;
+    }
   }catch{}
   return newDraft();
 }
@@ -38,8 +47,25 @@ async function readTest(id:string):Promise<TestFlow|null>{
   return json.data;
 }
 
-export function TestLeadFlow({organizationId,connected,workerRunning,workerMessage,onClose}:{organizationId:string;connected:boolean;workerRunning:boolean;workerMessage?:string|null;onClose:()=>void}){
-  const [draft,setDraft]=useState<Draft>(()=>restoreDraft(organizationId));
+type TestLeadFlowProps={organizationId:string;accounts?:WhatsAppAccount[];connected:boolean;workerRunning:boolean;workerMessage?:string|null;onClose:()=>void};
+
+export function TestLeadFlow(props:TestLeadFlowProps){
+  const {accounts}=props;
+  const [senderId,setSenderId]=useState(accounts?.length===1?accounts[0].id:'');
+  const [choosing,setChoosing]=useState(!!accounts&&accounts.length>1);
+  const account=accounts?.find(account=>account.id===senderId);
+  if(choosing)return <Modal title="Choose a WhatsApp account" description="The test lead and both notifications will use this account." onClose={props.onClose}>
+    <form className="simple-form" onSubmit={event=>{event.preventDefault();if(account)setChoosing(false);}}>
+      <Field label="WhatsApp account for test"><Select required value={senderId} onChange={event=>setSenderId(event.target.value)}><option value="">Choose a WhatsApp account</option>{accounts?.map(account=><option key={account.id} value={account.id}>{whatsappAccountLabel(account)}{account.status!=='CONNECTED'?' · Not connected':''}</option>)}</Select></Field>
+      <Button type="submit" variant="primary" disabled={!account}>Continue<ArrowRight size={16}/></Button>
+    </form>
+  </Modal>;
+  return <SelectedTestLeadFlow key={senderId||'default'} {...props} senderId={senderId||undefined} allowLegacyDraft={!!account&&account.id===accounts?.[0]?.id} accountLabel={account?whatsappAccountLabel(account):undefined} connected={accounts?account?.status==='CONNECTED':props.connected} onChooseAccount={accounts&&accounts.length>1?()=>setChoosing(true):undefined}/>;
+}
+
+function SelectedTestLeadFlow({organizationId,connected,workerRunning,workerMessage,onClose,senderId,accountLabel,onChooseAccount,allowLegacyDraft}:TestLeadFlowProps&{senderId?:string;accountLabel?:string;onChooseAccount?:()=>void;allowLegacyDraft?:boolean}){
+  const [draft,setDraft]=useState<Draft>(()=>restoreDraft(organizationId,senderId,allowLegacyDraft));
+  const contactsPath=`simple/contacts${senderId?`?accountId=${encodeURIComponent(senderId)}`:''}`;
   const [contacts,setContacts]=useState<WhatsAppContact[]>([]);const [search,setSearch]=useState('');
   const [contactFilter,setContactFilter]=useState<WhatsAppContactFilter>('all');
   const [contactsLoading,setContactsLoading]=useState(true);const [contactsError,setContactsError]=useState('');
@@ -47,19 +73,19 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
   const sending=useRef(false);
   const {step,recipients,executiveNotificationPhone,notificationPhone,run,watchId}=draft;
   const update=(values:Partial<Draft>)=>setDraft(current=>({...current,...values}));
-  useEffect(()=>{try{sessionStorage.setItem(storageKey(organizationId),JSON.stringify({...draft,savedAt:Date.now()}));}catch{}},[draft,organizationId]);
+  useEffect(()=>{try{sessionStorage.setItem(storageKey(organizationId,senderId),JSON.stringify({...draft,savedAt:Date.now()}));}catch{}},[draft,organizationId,senderId]);
   useEffect(()=>{
     if(!connected){setContactsLoading(false);return;}
     let active=true;
-    const fetchContacts=()=>api<{contacts:WhatsAppContact[];error?:string|null}>('simple/contacts').then(value=>{if(active){setContacts(value.contacts);setContactsLoading(false);setContactsError(value.error||'');}}).catch(error=>{if(active){setContactsLoading(false);setContactsError(errorMessage(error));}});
+    const fetchContacts=()=>api<{contacts:WhatsAppContact[];error?:string|null}>(contactsPath).then(value=>{if(active){setContacts(value.contacts);setContactsLoading(false);setContactsError(value.error||'');}}).catch(error=>{if(active){setContactsLoading(false);setContactsError(errorMessage(error));}});
     void fetchContacts();
-    api('simple/contacts/refresh','POST').catch(error=>{if(active)setContactsError(errorMessage(error));});
+    api('simple/contacts/refresh','POST',senderId?{accountId:senderId}:undefined).catch(error=>{if(active)setContactsError(errorMessage(error));});
     const timer=setInterval(fetchContacts,4000);
     return()=>{active=false;clearInterval(timer);};
-  },[connected]);
+  },[connected,contactsPath,senderId]);
   async function refreshContacts(){
     setContactsError('');
-    try{await api('simple/contacts/refresh','POST');const value=await api<{contacts:WhatsAppContact[];error?:string|null}>('simple/contacts');setContacts(value.contacts);setContactsError(value.error||'');}catch(error){setContactsError(errorMessage(error));}
+    try{await api('simple/contacts/refresh','POST',senderId?{accountId:senderId}:undefined);const value=await api<{contacts:WhatsAppContact[];error?:string|null}>(contactsPath);setContacts(value.contacts);setContactsError(value.error||'');}catch(error){setContactsError(errorMessage(error));}
   }
   useEffect(()=>{
     if(!watchId||busy||terminal(run))return;
@@ -105,7 +131,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
       if(!workerRunning)throw new Error(workerMessage||'The WhatsApp connection service is offline. Try again when it restarts.');
       sending.current=true;setBusy(true);update({notificationPhone:owner,executiveNotificationPhone:executive,step:'progress',watchId:draft.requestId});
       try{
-        const result=await api<TestFlow>('simple/test-flow','POST',{requestId:draft.requestId,recipients:recipients.map(({name,phone})=>({name,phone})),executiveNotificationPhone:executive,notificationPhone:owner});
+        const result=await api<TestFlow>('simple/test-flow','POST',{requestId:draft.requestId,...(senderId?{senderId}:{}),recipients:recipients.map(({name,phone})=>({name,phone})),executiveNotificationPhone:executive,notificationPhone:owner});
         update({run:result,watchId:result.id});
       }catch(error){
         try{
@@ -120,7 +146,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
   const people=whatsAppContactOptions(contacts,search,contactFilter);
   const close=()=>{if(!busy)onClose();};
   const firstRecipient=recipients[0]?.name||'Recipient Name';
-  return <Modal title={title} description="Try the WhatsApp flow without connecting a sheet." onClose={close}>
+  return <Modal title={title} description={accountLabel?`Sending from ${accountLabel}`:'Try the WhatsApp flow without connecting a sheet.'} onClose={close}>
     {step==='progress'?<div className="simple-form simple-test-progress">
       {error&&<p role="alert" className="alert error">{error}</p>}
       <div aria-live="polite">
@@ -140,6 +166,7 @@ export function TestLeadFlow({organizationId,connected,workerRunning,workerMessa
       {error&&<p role="alert" className="alert error">{error}</p>}
       {contactsError&&<p role="status" className="alert info">{contactsError}</p>}
       {step==='recipients'?<>
+        {onChooseAccount&&<Button type="button" onClick={onChooseAccount}>Change WhatsApp account</Button>}
         <p className="simple-share-note">Choose up to 10 contacts or groups. Each receives one sample lead, followed by a notification to the executive destination and then to yours.</p>
         <div className="simple-recipient-search"><input aria-label="Search test contacts and groups" placeholder="Search contacts and groups" value={search} onChange={event=>setSearch(event.target.value)}/><Button type="button" variant="ghost" aria-label="Refresh test contacts and groups" onClick={refreshContacts}><RefreshCw size={16}/></Button></div>
         <WhatsAppContactFilters contacts={contacts} value={contactFilter} onChange={setContactFilter} label="Test recipient contact types"/>

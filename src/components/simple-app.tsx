@@ -2,12 +2,11 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, FileSpreadsheet, FlaskConical, LogOut, MessageCircle, Pause, Play, Plus, RefreshCw, Search, Trash2, Users, X } from 'lucide-react';
 import { api, Button, Field, Modal, Select } from './ui';
 import { isWhatsAppGroup, type WhatsAppContact } from '@/lib/simple-shared';
-import { WhatsAppBrowserLogin } from './whatsapp-browser-login';
-import { WhatsAppBackgroundLogin } from './whatsapp-background-login';
+import { WhatsAppAccounts } from './whatsapp-accounts';
 import { PhoneLoginSettings } from './phone-login-settings';
 import { ConnectSheet } from './connect-sheet';
 import { ConnectionArt } from './connection-art';
@@ -15,17 +14,18 @@ import { TestLeadFlow } from './test-lead-flow';
 import { FeedbackLinkToggle } from './feedback-link-toggle';
 import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
 import { WhatsAppContactFilters, whatsAppContactOptions, type WhatsAppContactFilter } from './whatsapp-contact-options';
-import { useWhatsAppConnection, type WhatsAppAccount } from './use-whatsapp-connection';
+import { whatsappAccountLabel, type WhatsAppAccount, type WhatsAppConnection } from './use-whatsapp-connection';
 
-type SheetSummary={id:string;name:string;project?:string;sendFeedbackLink?:boolean;worksheetName:string;googleAuthorized?:boolean;appsScriptConnected?:boolean;lastSyncAt:string|null;lastSyncError:string|null;pollInterval?:number;leadCount:number;enabled:boolean;executiveNotificationPhone?:string|null;notificationPhone?:string|null;recipients:Array<WhatsAppContact&{leadCount?:number}>;delivery?:{submitted:number;queued:number;failed:number;error:string|null};sentNotificationError?:string|null;writeback?:{pending:number;failed:number;error:string|null}};
+type SheetSummary={id:string;name:string;project?:string;sendFeedbackLink?:boolean;worksheetName:string;senderId?:string|null;sender?:WhatsAppAccount|null;googleAuthorized?:boolean;appsScriptConnected?:boolean;lastSyncAt:string|null;lastSyncError:string|null;pollInterval?:number;leadCount:number;enabled:boolean;executiveNotificationPhone?:string|null;notificationPhone?:string|null;recipients:Array<WhatsAppContact&{leadCount?:number}>;delivery?:{submitted:number;queued:number;failed:number;error:string|null};sentNotificationError?:string|null;writeback?:{pending:number;failed:number;error:string|null}};
 type Account=WhatsAppAccount;
-type State={user:{name:string;email:string|null;phone?:string|null;pinEnabled?:boolean;twoFactor?:boolean};organization:{id:string;name:string};account:Account|null;sheets:SheetSummary[];workerRunning:boolean;workerMessage?:string|null;whatsappLoginMode?:'background'|'browser'|'qr';feedbackError?:string|null;publicSheetWritebackAvailable?:boolean};
+type State={user:{name:string;email:string|null;phone?:string|null;pinEnabled?:boolean;twoFactor?:boolean};organization:{id:string;name:string};account:Account|null;accounts?:Account[];sheets:SheetSummary[];workerRunning:boolean;workerMessage?:string|null;whatsappLoginMode?:'background'|'browser'|'qr';feedbackError?:string|null;publicSheetWritebackAvailable?:boolean};
 const message=(e:unknown)=>e instanceof Error?e.message:'Please try again.';
 
 export function SimpleApp(){
   const pathname=usePathname();const router=useRouter();
   const [workspace,setState]=useState<State|null>(null);const [error,setError]=useState('');const [busy,setBusy]=useState(false);
-  const whatsapp=useWhatsAppConnection(workspace,setError);const state=workspace?{...workspace,...whatsapp.connection}:null;
+  const state=workspace;
+  const updateWhatsApp=useCallback((value:WhatsAppConnection)=>setState(current=>current?{...current,...value,accounts:value.accounts??current.accounts}:current),[]);
   const [connectOpen,setConnectOpen]=useState(false);const [recipientSheet,setRecipientSheet]=useState<string|null>(null);
   const [scriptSheet,setScriptSheet]=useState<SheetSummary|null>(null);const [connectionNotice,setConnectionNotice]=useState('');
   const [loginSettings,setLoginSettings]=useState(false);
@@ -40,7 +40,10 @@ export function SimpleApp(){
   async function action(path:string,method='POST',body?:unknown){setBusy(true);setError('');try{const result=await api<{writeback?:{error?:string|null}}>(`simple/${path}`,method,body);await reload();if(result.writeback?.error)setError(result.writeback.error);}catch(e){setError(message(e));}finally{setBusy(false);}}
   function connectScript(sheet:SheetSummary){setScriptSheet(sheet);setConnectOpen(true);}
   function updateFeedbackLink(id:string,sendFeedbackLink:boolean){setState(current=>current?{...current,sheets:current.sheets.map(sheet=>sheet.id===id?{...sheet,sendFeedbackLink}:sheet)}:current);}
-  const account=state?.account;const connected=account?.status==='CONNECTED';
+  const account=state?.account;
+  const accounts=state?.accounts??(account?[account]:[]);
+  const connectedCount=accounts.filter(account=>account.status==='CONNECTED').length;
+  const connected=connectedCount>0;
   const currentSheet=state?.sheets.find(s=>s.id===recipientSheet);
   const section=pathname==='/sheets'?'sheets':pathname==='/whatsapp'?'whatsapp':'dashboard';
   return <div className="simple-app">
@@ -53,7 +56,7 @@ export function SimpleApp(){
       {!state?<p className="simple-loading">Loading your workspace…</p>:<>
         {section==='dashboard'&&<><div className="simple-intro"><span className="simple-kicker">SHEETS → WHATSAPP</span><h1>Your leads. Sent automatically.</h1><p>Connect your sheets, link WhatsApp, and choose who receives each lead.</p><ConnectionArt/></div><div className="simple-cards">
           <Link href="/sheets" className="simple-connect-card"><div className="simple-card-icon sheets"><FileSpreadsheet size={30}/></div><h2>Connect Sheets</h2><p>Add one or more Google Sheets.<br/>Choose recipients for each sheet.</p><div className="simple-card-bottom"><span>{state.sheets.length?`${state.sheets.length} sheet${state.sheets.length===1?'':'s'} connected`:'No sheets connected'}</span><ArrowRight size={22}/></div></Link>
-          <Link href="/whatsapp" className="simple-connect-card"><div className="simple-card-icon whatsapp"><MessageCircle size={30}/></div><h2>Connect WhatsApp</h2><p>Scan one QR code to link your account.<br/>Send leads to its contacts and groups.</p><div className="simple-card-bottom"><span className={connected?'simple-connected':''}>{connected?`Connected ${account?.phone||''}`:'Link your WhatsApp account'}</span><ArrowRight size={22}/></div></Link>
+          <Link href="/whatsapp" className="simple-connect-card"><div className="simple-card-icon whatsapp"><MessageCircle size={30}/></div><h2>Connect WhatsApp</h2><p>Link one or more WhatsApp accounts.<br/>Choose the sending account for each sheet.</p><div className="simple-card-bottom"><span className={connected?'simple-connected':''}>{connected?`${connectedCount} account${connectedCount===1?'':'s'} connected`:'Link your WhatsApp accounts'}</span><ArrowRight size={22}/></div></Link>
         </div><div className="simple-how"><span>1. Connect</span><ArrowRight size={15}/><span>2. Choose contacts or groups</span><ArrowRight size={15}/><span>3. Leads go out, one by one</span></div>{state.sheets.length>0&&<section className="simple-dashboard-sheets" aria-label="Connected sheets"><div className="simple-page-heading"><h2>Your connected sheets</h2><Link className="inline-link" href="/sheets">Manage sheets<ArrowRight size={15}/></Link></div><SheetCards sheets={state.sheets} connected={connected} busy={busy} onRecipients={setRecipientSheet} onScript={connectScript} onToggle={sheet=>action(`sheets/${sheet.id}/pause`,'PUT',{enabled:!sheet.enabled})} onDelete={setDeletingSheet} onWriteback={sheet=>action(`sheets/${sheet.id}/writeback`)} onProject={setProjectSheet} onFeedbackSaved={updateFeedbackLink}/></section>}</>}
         {section==='sheets'&&<><div className="simple-page-heading"><div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>Your Google Sheets</h1><p>Each contact or group receives their lead count, then the order repeats.</p></div><Button variant="primary" onClick={()=>setConnectOpen(true)}><Plus size={17}/>{state.sheets.length?'Connect another sheet':'Connect sheet'}</Button></div>
           {!connected&&<Link className="simple-connect-notice" href="/whatsapp"><MessageCircle size={19}/><span>Connect WhatsApp to see your contacts and groups and start sending.</span><ArrowRight size={18}/></Link>}
@@ -61,25 +64,26 @@ export function SimpleApp(){
           {state.publicSheetWritebackAvailable===false&&state.sheets.length>0&&<p className="alert info">Feedback is saved in SmartLead. Automatic feedback updates to public Google Sheets are unavailable with this connection.</p>}
           {!state.sheets.length?<div className="simple-empty"><FileSpreadsheet size={42}/><h2>Connect your first sheet</h2><p>Paste a Google Sheets link. You can add more sheets whenever you need.</p><Button variant="primary" onClick={()=>setConnectOpen(true)}><Plus size={16}/>Connect sheet</Button></div>:<SheetCards sheets={state.sheets} connected={connected} busy={busy} onRecipients={setRecipientSheet} onScript={connectScript} onToggle={sheet=>action(`sheets/${sheet.id}/pause`,'PUT',{enabled:!sheet.enabled})} onDelete={setDeletingSheet} onWriteback={sheet=>action(`sheets/${sheet.id}/writeback`)} onProject={setProjectSheet} onFeedbackSaved={updateFeedbackLink}/>}
         </>}
-        {section==='whatsapp'&&<><div className="simple-page-heading"><div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>Your WhatsApp</h1><p>One account for all your connected sheets.</p></div></div><section className="simple-whatsapp-panel">
-          {state.whatsappLoginMode==='background'||state.whatsappLoginMode==='qr'?<WhatsAppBackgroundLogin account={account} busy={whatsapp.busy} disconnecting={whatsapp.disconnecting} workerRunning={state.workerRunning} loginMode={state.whatsappLoginMode} onConnect={whatsapp.connect} onDisconnect={whatsapp.disconnect}/>:<WhatsAppBrowserLogin account={account} busy={whatsapp.busy} disconnecting={whatsapp.disconnecting} workerRunning={state.workerRunning} onConnect={whatsapp.connect} onDisconnect={whatsapp.disconnect}/>}
-        </section></>}
+        {section==='whatsapp'&&<><div className="simple-page-heading"><div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>Your WhatsApp</h1></div></div><WhatsAppAccounts initial={state} onChange={updateWhatsApp} onError={setError}/></>}
         {!state.workerRunning&&(section==='whatsapp'||state.sheets.some(s=>s.enabled)||account&&account.status!=='DISCONNECTED')&&<p role="status" className="simple-worker-note">{state.workerMessage||'WhatsApp connection service is offline. Please try again after it restarts.'}</p>}
       </>}
     </main>
     {connectOpen&&<ConnectSheet initialSheet={scriptSheet} onClose={closeConnect} onConnected={async(id,reauthorized)=>{closeConnect();await reload();if(!reauthorized)setRecipientSheet(id);else setConnectionNotice('Apps Script connected. Saved lead fields are queued for synchronization.');router.push('/sheets');}}/>}
     {deletingSheet&&<DeleteSheet sheet={deletingSheet} onClose={closeDelete} onDeleted={()=>{setState(current=>current?{...current,sheets:current.sheets.filter(sheet=>sheet.id!==deletingSheet.id)}:current);if(recipientSheet===deletingSheet.id)setRecipientSheet(null);setDeletingSheet(null);void reload().catch(e=>setError(message(e)));}}/>}
-    {currentSheet&&<RecipientPicker sheet={currentSheet} connected={connected} onClose={closeRecipients} onSaved={async()=>{setRecipientSheet(null);await reload();}}/>}
+    {currentSheet&&<RecipientPicker key={currentSheet.id} sheet={currentSheet} accounts={accounts} scopedAccounts={!!state?.accounts} onClose={closeRecipients} onSaved={async()=>{setRecipientSheet(null);await reload();}}/>}
     {projectSheet&&<ProjectName sheet={projectSheet} onClose={closeProject} onSaved={async()=>{setProjectSheet(null);await reload();}}/>}
-    {state&&testFlowOpen&&<TestLeadFlow organizationId={state.organization.id} connected={connected} workerRunning={state.workerRunning} workerMessage={state.workerMessage} onClose={()=>setTestFlowOpen(false)}/>}
+    {state&&testFlowOpen&&<TestLeadFlow organizationId={state.organization.id} accounts={state.accounts} connected={connected} workerRunning={state.workerRunning} workerMessage={state.workerMessage} onClose={()=>setTestFlowOpen(false)}/>}
   </div>;
 }
 
-function SheetCards({sheets,connected,busy,onRecipients,onToggle,onDelete,onScript,onWriteback,onProject,onFeedbackSaved}:{sheets:SheetSummary[];connected:boolean;busy:boolean;onRecipients:(id:string)=>void;onToggle:(sheet:SheetSummary)=>void;onDelete:(sheet:SheetSummary)=>void;onScript:(sheet:SheetSummary)=>void;onWriteback:(sheet:SheetSummary)=>void;onProject:(sheet:SheetSummary)=>void;onFeedbackSaved:(id:string,sendFeedbackLink:boolean)=>void}){
-  return <div className="simple-sheet-list">{sheets.map(sheet=><article className="simple-sheet" key={sheet.id}>
+function SheetCards({sheets,connected:defaultConnected,busy,onRecipients,onToggle,onDelete,onScript,onWriteback,onProject,onFeedbackSaved}:{sheets:SheetSummary[];connected:boolean;busy:boolean;onRecipients:(id:string)=>void;onToggle:(sheet:SheetSummary)=>void;onDelete:(sheet:SheetSummary)=>void;onScript:(sheet:SheetSummary)=>void;onWriteback:(sheet:SheetSummary)=>void;onProject:(sheet:SheetSummary)=>void;onFeedbackSaved:(id:string,sendFeedbackLink:boolean)=>void}){
+  return <div className="simple-sheet-list">{sheets.map(sheet=>{
+    const connected=sheet.sender?.status==='CONNECTED'||sheet.senderId===undefined&&defaultConnected;
+    return <article className="simple-sheet" key={sheet.id}>
     <div className="simple-sheet-top"><div className="simple-card-icon sheets"><FileSpreadsheet size={24}/></div><div className="simple-sheet-title"><h2>{sheet.name}</h2><p>{sheet.worksheetName}</p></div><span className={`simple-status ${sheet.enabled&&connected?'on':''}`}>{sheet.enabled?(sheet.delivery?.failed?'Some sends need checking':connected?'Sending automatically':'Waiting for WhatsApp'):sheet.recipients.length?'Paused':'Choose recipients'}</span></div>
     <div className="simple-sheet-people"><Users size={17}/><span>{sheet.recipients.length?sheet.recipients.map(p=>`${p.name} (${p.leadCount||1} ${(p.leadCount||1)===1?'lead':'leads'})`).join(' → '):'No recipients selected'}</span>{sheet.recipients.length>1&&<span className="muted">→ repeat</span>}</div>
     <div className="row between" style={{flexWrap:'wrap'}}><span style={{overflowWrap:'anywhere',minWidth:0}}>Project: <strong>{sheet.project||sheet.name}</strong></span><Button disabled={busy} onClick={()=>onProject(sheet)}>Edit project</Button></div>
+    <div className="simple-sheet-account"><MessageCircle size={17}/><span><small>Sending account</small><strong>{sheet.sender?whatsappAccountLabel(sheet.sender):sheet.senderId===undefined&&connected?'Connected WhatsApp account':'Choose a WhatsApp account'}</strong>{sheet.sender&&sheet.sender.status!=='CONNECTED'&&<small>Disconnected · leads wait for this account to reconnect.</small>}</span><Button disabled={busy} onClick={()=>onRecipients(sheet.id)}>{sheet.senderId?'Change account':'Choose account'}</Button></div>
     <SheetFeedbackLink sheet={sheet} onSaved={onFeedbackSaved}/>
     {sheet.executiveNotificationPhone&&<p className="muted">Executive lead notifications go to {isWhatsAppGroup(sheet.executiveNotificationPhone)?'a WhatsApp group':sheet.executiveNotificationPhone}.</p>}
     {sheet.notificationPhone&&<p className="muted">Your sent notifications go to {isWhatsAppGroup(sheet.notificationPhone)?'a WhatsApp group':sheet.notificationPhone}{sheet.executiveNotificationPhone?' after the executive is notified':''}.</p>}
@@ -92,7 +96,7 @@ function SheetCards({sheets,connected,busy,onRecipients,onToggle,onDelete,onScri
     {sheet.writeback&&(sheet.writeback.pending+sheet.writeback.failed)>0&&<Button busy={busy} onClick={()=>onWriteback(sheet)}><RefreshCw size={15}/>Update sheet now</Button>}
     <div className="row"><Button disabled={busy} onClick={()=>onScript(sheet)}>{sheet.appsScriptConnected?'Reconnect Apps Script':'Connect Apps Script'}</Button><span className="muted">{sheet.appsScriptConnected?'Apps Script connected':'Connect Apps Script to save lead updates to this sheet.'}</span></div>
     <div className="simple-sheet-bottom"><span className="muted">{sheet.leadCount} lead{sheet.leadCount===1?'':'s'} imported{sheet.enabled?` · Checks for new leads every ${sheet.pollInterval||5} seconds`:''}</span><div className="row"><Button onClick={()=>onRecipients(sheet.id)}><Users size={15}/>{sheet.recipients.length?'Edit recipients':'Choose recipients'}</Button>{sheet.recipients.length>0&&<Button busy={busy} onClick={()=>onToggle(sheet)}>{sheet.enabled?<Pause size={15}/>:<Play size={15}/>} {sheet.enabled?'Pause':'Resume'}</Button>}<Button variant="danger" disabled={busy} aria-label={`Delete ${sheet.name}`} onClick={()=>onDelete(sheet)}><Trash2 size={15}/>Delete sheet</Button></div></div>
-  </article>)}</div>;
+  </article>;})}</div>;
 }
 
 function SheetFeedbackLink({sheet,onSaved}:{sheet:SheetSummary;onSaved:(id:string,sendFeedbackLink:boolean)=>void}){
@@ -134,7 +138,12 @@ function DeleteSheet({sheet,onClose,onDeleted}:{sheet:SheetSummary;onClose:()=>v
   </Modal>;
 }
 
-function RecipientPicker({sheet,connected,onClose,onSaved}:{sheet:SheetSummary;connected:boolean;onClose:()=>void;onSaved:()=>Promise<void>}){
+function RecipientPicker({sheet,accounts,scopedAccounts,onClose,onSaved}:{sheet:SheetSummary;accounts:Account[];scopedAccounts:boolean;onClose:()=>void;onSaved:()=>Promise<void>}){
+  const [senderId,setSenderId]=useState(sheet.senderId||(accounts.length===1?accounts[0].id:''));
+  const connected=accounts.find(account=>account.id===senderId)?.status==='CONNECTED';
+  const contactsPath=`simple/contacts${scopedAccounts&&senderId?`?accountId=${encodeURIComponent(senderId)}`:''}`;
+  const accountInput=scopedAccounts&&senderId?{accountId:senderId}:undefined;
+  const currentSender=useRef(senderId);currentSender.current=senderId;
   const [contacts,setContacts]=useState<WhatsAppContact[]>([]);
   const [selected,setSelected]=useState<Array<WhatsAppContact&{leadCount:number|''}>>(()=>sheet.recipients.map(p=>({...p,leadCount:p.leadCount||1})));
   const [executiveNotificationPhone,setExecutiveNotificationPhone]=useState(sheet.executiveNotificationPhone||'');
@@ -143,25 +152,30 @@ function RecipientPicker({sheet,connected,onClose,onSaved}:{sheet:SheetSummary;c
   const [search,setSearch]=useState('');const [phone,setPhone]=useState('');const [name,setName]=useState('');const [busy,setBusy]=useState(false);const [loading,setLoading]=useState(true);const [error,setError]=useState('');const [contactsError,setContactsError]=useState('');
   const [contactFilter,setContactFilter]=useState<WhatsAppContactFilter>('all');
   useEffect(()=>{
-    if(!connected){setLoading(false);return;}
+    setContacts([]);setContactsError('');setLoading(connected);
+    if(!connected)return;
     let active=true;
-    const fetchContacts=()=>api<{contacts:WhatsAppContact[];error?:string}>('simple/contacts').then(data=>{
+    const fetchContacts=()=>api<{contacts:WhatsAppContact[];error?:string}>(contactsPath).then(data=>{
       if(!active)return;
       setContacts(data.contacts);setLoading(false);
       setSelected(current=>current.map(person=>{const contact=data.contacts.find(c=>c.phone===person.phone);return contact&&contact.name!==contact.phone?{...person,name:contact.name}:person;}));
       setContactsError(data.error||'');
     }).catch(e=>{if(active){setContactsError(message(e));setLoading(false);}});
-    fetchContacts();api('simple/contacts/refresh','POST').catch(e=>{if(active)setContactsError(message(e));});
+    fetchContacts();api('simple/contacts/refresh','POST',scopedAccounts?{accountId:senderId}:undefined).catch(e=>{if(active)setContactsError(message(e));});
     const timer=setInterval(fetchContacts,4000);return()=>{active=false;clearInterval(timer);};
-  },[connected]);
+  },[connected,contactsPath,scopedAccounts,senderId]);
+  function changeAccount(id:string){
+    setSenderId(id);setSelected([]);setContacts([]);setExecutiveNotificationPhone('');setNotificationPhone('');setSearch('');setPhone('');setName('');setContactFilter('all');setError('');setContactsError('');setStep('recipients');
+  }
   function toggle(person:WhatsAppContact){setSelected(s=>s.some(p=>p.phone===person.phone)?s.filter(p=>p.phone!==person.phone):[...s,{...person,leadCount:1}]);}
-  async function refreshContacts(){setContactsError('');try{await api('simple/contacts/refresh','POST');const data=await api<{contacts:WhatsAppContact[];error?:string|null}>('simple/contacts');setContacts(data.contacts);setContactsError(data.error||'');}catch(e){setContactsError(message(e));}}
+  async function refreshContacts(){setContactsError('');const requestedSender=senderId;try{await api('simple/contacts/refresh','POST',accountInput);const data=await api<{contacts:WhatsAppContact[];error?:string|null}>(contactsPath);if(currentSender.current!==requestedSender)return;setContacts(data.contacts);setContactsError(data.error||'');}catch(e){if(currentSender.current===requestedSender)setContactsError(message(e));}}
   function addNumber(){const value=phone.trim();if(!/^\+?[\d\s()-]{7,25}$/.test(value)){setError('Enter a valid phone number, including country code.');return;}const digits=value.replace(/\D/g,'');const number=value.startsWith('+')?`+${digits}`:digits.length===10?`+91${digits}`:`+${digits}`;if(selected.some(p=>p.phone===number)){setError('This number is already selected.');return;}const person={name:name.trim()||contacts.find(c=>c.phone===number)?.name||number,phone:number,leadCount:1};setSelected(s=>[...s,person]);setPhone('');setName('');setError('');}
-  async function save(e:React.FormEvent){e.preventDefault();setError('');if(step==='recipients'){setStep('executive');return;}if(step==='executive'){setStep('notifications');return;}setBusy(true);try{await api(`simple/sheets/${sheet.id}/recipients`,'PUT',{recipients:selected.map(({name,phone,leadCount})=>({name,phone,leadCount:Number(leadCount)})),executiveNotificationPhone:executiveNotificationPhone.trim()||null,notificationPhone:notificationPhone.trim()||null});await onSaved();}catch(e){setError(message(e));}finally{setBusy(false);}}
+  async function save(e:React.FormEvent){e.preventDefault();setError('');if(!senderId||!connected){setError('Choose a connected WhatsApp account first.');return;}if(step==='recipients'){setStep('executive');return;}if(step==='executive'){setStep('notifications');return;}setBusy(true);try{await api(`simple/sheets/${sheet.id}/recipients`,'PUT',{senderId,recipients:selected.map(({name,phone,leadCount})=>({name,phone,leadCount:Number(leadCount)})),executiveNotificationPhone:executiveNotificationPhone.trim()||null,notificationPhone:notificationPhone.trim()||null});await onSaved();}catch(e){setError(message(e));}finally{setBusy(false);}}
   const available=[...contacts,...selected.filter(s=>!contacts.some(c=>c.phone===s.phone))];
   const people=whatsAppContactOptions(available,search,contactFilter);
   return <Modal title={step==='recipients'?'Who should receive these leads?':step==='executive'?'Send lead notifications to an executive?':'Where should your sent notifications go?'} description={`${sheet.name} · ${sheet.worksheetName}`} onClose={busy?()=>{}:onClose}>
-    {!connected?<div className="simple-modal-empty"><MessageCircle size={36}/><h3>Connect WhatsApp first</h3><p>Your WhatsApp contacts and groups will appear here after you link your account.</p><Link href="/whatsapp" className="btn primary" onClick={onClose}>Connect WhatsApp<ArrowRight size={16}/></Link></div>:<form className="simple-form" onSubmit={save}>
+    <div className="simple-form simple-sender-choice"><Field label="WhatsApp account for this sheet"><Select value={senderId} disabled={busy||step!=='recipients'} onChange={event=>changeAccount(event.target.value)}><option value="">Choose a WhatsApp account</option>{accounts.map(account=><option key={account.id} value={account.id}>{whatsappAccountLabel(account)}{account.status!=='CONNECTED'?' · Not connected':''}</option>)}</Select></Field><p className="simple-fine-print">Leads and notifications are sent through this account. Changing accounts clears the current recipient choices.</p></div>
+    {!connected?<div className="simple-modal-empty"><MessageCircle size={36}/><h3>{senderId||!accounts.length?'Connect WhatsApp first':'Choose a sending account'}</h3><p>{!senderId&&accounts.length?'Select an account above to load its contacts and groups.':'Link this WhatsApp account to choose its contacts and groups.'}</p><Link href="/whatsapp" className="btn primary" onClick={onClose}>Connect WhatsApp<ArrowRight size={16}/></Link></div>:<form className="simple-form" onSubmit={save}>
       {error&&<div role="alert" className="alert error">{error}</div>}
       {contactsError&&<div role="alert" className="alert error">{contactsError}</div>}
       {step==='recipients'?<>

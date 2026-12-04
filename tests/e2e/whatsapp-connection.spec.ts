@@ -218,7 +218,7 @@ test('a confirmed socket QR scan shows login progress until the account is actua
   await expect(page.getByRole('button',{name:'Finishing login',exact:true})).toBeDisabled();await expect(page.getByRole('button',{name:'Log out of WhatsApp',exact:true})).toBeEnabled();
   state.account.status='CONNECTED';state.account.phone='+919876543210';
   await expect(page.getByRole('heading',{name:'WhatsApp connected',exact:true})).toBeVisible({timeout:2500});
-  await expect(page.getByText('+919876543210',{exact:true})).toBeVisible();await expect(page.getByText('QR scanned. Finishing WhatsApp login…',{exact:true})).toHaveCount(0);
+  await expect(page.locator('.simple-whatsapp-panel').getByText('+919876543210',{exact:true})).toBeVisible();await expect(page.getByText('QR scanned. Finishing WhatsApp login…',{exact:true})).toHaveCount(0);
 });
 
 for(const mode of ['background','browser'] as const){

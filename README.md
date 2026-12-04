@@ -1,6 +1,6 @@
 # SmartLead
 
-A simple Google Sheets → WhatsApp lead sender. Log in, connect multiple sheets, link one WhatsApp Web account, and choose recipients for each sheet. Leads go to one selected person at a time in order, then repeat.
+A simple Google Sheets → WhatsApp lead sender. Log in, connect multiple sheets and WhatsApp accounts, then choose a sending account and recipients for each sheet. Leads go to one selected person or group at a time in order, then repeat.
 
 ## Separate organisations
 
@@ -25,12 +25,14 @@ Node.js **22.18 or newer** is required. Configure MongoDB using the steps below 
 Double-click **Start SmartLead.cmd**. It starts both the built application and automatic sending in the background, waits until they are ready, and opens **http://127.0.0.1:3000/login**. They keep running after the launcher closes. Run the launcher again after restarting Windows; opening it again while the app is running reuses the existing processes. Logs are in `data/smartlead-server.log`, `data/smartlead-server.error.log`, `data/smartlead-worker.log`, and `data/smartlead-worker.error.log`.
 
 1. Log in. The dashboard has only **Connect Sheets** and **Connect WhatsApp** cards.
-2. Open **Connect WhatsApp** → **Connect WhatsApp** and scan the QR shown in SmartLead. The default socket connection runs without Chromium or a desktop window. Its encrypted saved login is reused when available. After linking, you can close the dashboard; the background worker keeps sending.
+2. Open **Connect WhatsApp** → **Connect WhatsApp** and scan the QR shown in SmartLead. Use **Add WhatsApp account** to name and link additional accounts, then select an account card to connect or log out of that account. Each account keeps its own saved login, contacts, and groups. The default socket connection runs without Chromium or a desktop window. After linking, you can close the dashboard; the background worker keeps sending.
 3. Open **Connect Sheets**, paste the link and choose **Continue**. Copy the generated Apps Script code into the spreadsheet’s **Extensions → Apps Script** editor and save it.
 4. Deploy it as a **Web app**, **Execute as: Me**, **Who has access: Anyone**. Authorize the script in Google, paste the deployment’s **/exec** URL into SmartLead, then select **Check connection**. After read and write access is confirmed, choose the tab and name/phone columns. The sheet can stay private.
 5. Select recipients from your linked WhatsApp account in delivery order and enter **Leads / turn** beside each selected person (1–1000). With counts **2, 1**, the first person receives leads 1–2, the second receives lead 3, then the cycle repeats. If someone is missing, add their phone number. Choose **Next: executive notifications** and optionally enter the executive's WhatsApp number for `New lead (Lead Name) shared to (Recipient Name).` Choose **Next: your notifications** and optionally enter your number for `New lead (Lead Name, Phone Number) shared to (Recipient Name) and executive also updated.` Notifications follow the lead submission and sheet update; yours waits for the executive notification to be accepted. If executive notifications are disabled, your message omits the executive confirmation. Each notification number must be separate from the lead recipients; leave either blank to disable that notification. **Save & start sending** starts the queue. A new conversation starts on the first message to a registered WhatsApp number.
 
 After entering a sheet's project name, choose whether to **Send feedback link**. The switch defaults to **On**. Change it anytime from that sheet's card or **Edit project**; the saved choice applies immediately to new and queued lead messages. **Off** removes the feedback prompt and link. Previously sent messages and their feedback links remain valid.
+
+After connecting a sheet, select **WhatsApp account for this sheet** before choosing recipients. Contacts, groups, leads, and sent notifications use that account. Each sheet shows its saved sending account; use **Change account** to choose another and configure its recipients. Changing accounts clears the choices in the dialog and takes effect when you save. A disconnected account holds its sheet's leads until it reconnects; another account is never substituted automatically. **Test lead flow** also lets you choose an account when several are available. Existing account sessions and sheet assignments are preserved; no database migration is required.
 
 **Delete sheet** removes the connection immediately, including its queued work, even while automation is running. Pausing first is not required. WhatsApp or Google requests already submitted may still finish; the remaining processing stops after deletion.
 

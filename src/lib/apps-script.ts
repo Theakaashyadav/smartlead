@@ -7,6 +7,7 @@ import {simpleSourceRows} from './public-sheets';
 import type {SheetProvider} from './google';
 import {appsScriptCode} from './apps-script-code';
 import {enqueue,refreshSimpleQueuedMessages,transaction} from './engine';
+import {singleSimpleSender} from './simple-accounts';
 import {SUCCESSFUL_SEND_STATUSES} from './delivery';
 import {SIMPLE_POLL_SECONDS} from './automation-policy';
 import {projectNameSchema} from './validation';
@@ -108,7 +109,7 @@ export async function connectAppsScriptSheet(user:User,input:{scriptSetupId:stri
   const outputCheck=await appsScriptRequest(settings,'prepare',{worksheetId:tab.id});
   if(outputCheck?.canWriteOutputs!==true)throw new AppError(502,'Apps Script did not confirm it can save the four output columns. Deploy the latest code and check again.','APPS_SCRIPT_VERIFY');
   const mapping=Object.fromEntries(Object.entries(input.columnMapping).filter(([key,value])=>['customerName','mobile','project','email','location','budget','source','requirement','leadDate','leadId'].includes(key)&&value));
-  const sender=await db.sender.findFirst({where:{organizationId:user.organizationId,provider:'WEB'},orderBy:{createdAt:'asc'}});
+  const sender=await singleSimpleSender(user.organizationId);
   const result=await transaction(async tx=>{
     const existing=await tx.sheet.findFirst({where:{organizationId:user.organizationId,connectionType:{startsWith:'SIMPLE_'},spreadsheetId:settings.spreadsheetId,worksheetId:tab.id}});
     if(settings.sheetId&&existing?.id!==settings.sheetId)throw new AppError(409,'The original sheet connection changed. Start again.');

@@ -10,6 +10,8 @@ import { db } from '@/lib/db';
 import { simpleAction } from '@/lib/simple';
 import { startWorkerService } from '@/lib/worker-service';
 import { workerHeartbeatFresh } from '@/lib/worker-status';
+import { requestWhatsAppDisconnect } from '@/lib/engine';
+import { socketAuthState } from '@/lib/whatsapp-socket-auth';
 
 let service:ReturnType<typeof startWorkerService>|undefined;
 let directory:string;
@@ -67,5 +69,30 @@ describe('real worker WhatsApp command integration',()=>{
     await vi.waitFor(()=>expect(transport.make).toHaveBeenCalledOnce());
     await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:'worker-connecting-account'}})).toMatchObject({status:'WAITING_QR',qrCode:expect.stringMatching(/^data:image\/png;base64,/)}));
     expect(await db.job.count({where:{type:'CONNECT'}})).toBe(0);
+  });
+  it('restores two accounts for one organisation and logs out only the selected account',async()=>{
+    const first=await db.sender.create({data:{id:'worker-multiple-first',organizationId:'legacy',name:'First account',provider:'WEB',status:'CONNECTING'}});
+    const second=await db.sender.create({data:{id:'worker-multiple-second',organizationId:'legacy',name:'Second account',provider:'WEB',status:'CONNECTING'}});
+    await ready();
+    await vi.waitFor(()=>expect(transport.make).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async()=>{
+      const accounts=await db.sender.findMany({where:{id:{in:[first.id,second.id]}}});
+      expect(accounts).toHaveLength(2);
+      for(const account of accounts)expect(account).toMatchObject({status:'WAITING_QR',qrCode:expect.stringMatching(/^data:image\/png;base64,/)});
+    });
+    const firstAuth=await socketAuthState(first.id),secondAuth=await socketAuthState(second.id);
+    expect(firstAuth.state.creds.noiseKey).not.toEqual(secondAuth.state.creds.noiseKey);
+    const secondBefore=await db.sender.findUniqueOrThrow({where:{id:second.id}});
+    const secondStoredAuth=await db.setting.findUniqueOrThrow({where:{key:`whatsapp-socket-auth:${second.id}:creds`}});
+    const contacts={contacts:[{name:'Second account contact',phone:'+919876543211'}],updatedAt:new Date().toISOString()};
+    await db.setting.create({data:{key:`whatsapp-contacts:${second.id}`,value:contacts}});
+
+    await requestWhatsAppDisconnect(first.id);
+    await vi.waitFor(async()=>expect(await db.sender.findUniqueOrThrow({where:{id:first.id}})).toMatchObject({status:'DISCONNECTED',phone:null,qrCode:null}));
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-socket-auth:${first.id}:`}}})).toBe(0);
+    expect(await db.sender.findUniqueOrThrow({where:{id:second.id}})).toMatchObject({status:'WAITING_QR',qrCode:secondBefore.qrCode});
+    expect((await db.setting.findUniqueOrThrow({where:{key:secondStoredAuth.key}})).value).toEqual(secondStoredAuth.value);
+    expect((await db.setting.findUniqueOrThrow({where:{key:`whatsapp-contacts:${second.id}`}})).value).toEqual(contacts);
+    expect(transport.instances.filter(socket=>socket.logout.mock.calls.length)).toHaveLength(1);
   });
 });
