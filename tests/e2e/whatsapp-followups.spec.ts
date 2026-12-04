@@ -10,7 +10,7 @@ const contacts={
   [accounts[1].id]:[{name:'Branch team',phone:'120363222222222222@g.us',kind:'group'},{name:'Branch executive',phone:'+919876543213'},{name:'Branch owner',phone:'+919876543214'}],
 };
 const iso=()=>new Date().toISOString();
-const config=(accountId=accounts[0].id):FollowupConfig=>({accountId,name:'Property ad follow-up',fallbackProject:'Noida Studios',greeting:'Hello {name}, thank you for asking about {project}.',completionMessage:'Thank you. Our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'location',text:'Which location do you prefer?'}],sendTiming:'AFTER_ANSWERS',recipients:[{...contacts[accountId][0],leadCount:1}],executiveNotificationPhone:contacts[accountId][1].phone,notificationPhone:contacts[accountId][2].phone,adMappings:[],reminderAfterMinutes:30,maxReminders:0});
+const config=(accountId=accounts[0].id):FollowupConfig=>({accountId,name:'Property ad follow-up',fallbackProject:'Noida Studios',greeting:'Hello {name}, thank you for asking about {project}.',completionMessage:'Thank you. Our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'location',text:'Which location do you prefer?'}],sendTiming:'AFTER_ANSWERS',recipients:[{...contacts[accountId][0],leadCount:1}],executiveNotificationPhone:contacts[accountId][1].phone,notificationPhone:contacts[accountId][2].phone,adMappings:[],reminderAfterMinutes:30,maxReminders:0,testMode:false});
 const rule=(enabled=false):FollowupRule=>({...config(),id:'saved-flow',enabled,activatedAt:enabled?iso():null,createdAt:iso(),updatedAt:iso(),conversationCount:0});
 
 function conversation(id:string,name:string,status:FollowupConversation['status']):FollowupConversationDetail{
@@ -19,7 +19,7 @@ function conversation(id:string,name:string,status:FollowupConversation['status'
 
 async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[]}={}){
   const rules=options.rules||[],leads=options.leads||[];
-  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],enabled:[] as {id:string;enabled:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[]};
+  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[]};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'followup-ui',name:'Follow-up workspace'},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr',account:accounts[0],accounts,sheets:[]};
   await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
   await page.route(/\/api\/simple\/contacts(?:\?.*)?$/,route=>{
@@ -47,6 +47,10 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
       const value=route.request().postDataJSON() as {enabled:boolean};requests.enabled.push({id:path[0],...value});
       const current=rules.find(rule=>rule.id===path[0]);if(current){Object.assign(current,value);return respond(current);}
     }
+    if(path.length===2&&path[1]==='test-mode'&&method==='PUT'){
+      const value=route.request().postDataJSON() as {testMode:boolean};requests.testMode.push({id:path[0],...value});
+      const current=rules.find(rule=>rule.id===path[0]);if(current){Object.assign(current,value,{updatedAt:iso()});return respond(current);}
+    }
     if(path[0]==='conversations'){
       const lead=leads.find(lead=>lead.id===path[1]);
       if(lead&&path.length===2&&method==='GET')return respond(lead);
@@ -70,7 +74,7 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   await page.setViewportSize({width:390,height:844});const f=await workspace(page);await page.goto('/dashboard');
   await page.getByRole('link',{name:'Follow-ups',exact:true}).click();await expect(page).toHaveURL(/\/whatsapp-followups$/);
   await expect(page.getByRole('heading',{name:'WhatsApp lead follow-ups',exact:true})).toBeVisible();
-  await expect(page.getByText('Only new individual chats with ad information start automatically.',{exact:false})).toBeVisible();
+  await expect(page.getByText('With Test mode off, new individual chats require Meta or Instagram ad information.',{exact:false})).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
   await expect(dialog).toContainText('New flows are saved paused.');
@@ -101,7 +105,7 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   await page.screenshot({path:test.info().outputPath('followup-editor-mobile.png'),fullPage:true});
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
   expect(f.requests.created).toHaveLength(1);expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,name:'Branch property enquiries',fallbackProject:'Branch Residences',sendTiming:'AFTER_ANSWERS',questions:[{text:'What is your budget?'},{text:'Which location do you prefer?'}],recipients:[{name:'Branch team',phone:contacts[accounts[1].id][0].phone,leadCount:2}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone,adMappings:[{match:'branch-ad-42',project:'Riverside Homes'}],maxReminders:2,reminderAfterMinutes:30});
-  expect(new Set(f.requests.created[0].questions.map(question=>question.id)).size).toBe(2);
+  expect(new Set(f.requests.created[0].questions.map(question=>question.id)).size).toBe(2);expect(f.requests.created[0].testMode).toBe(false);
   expect(f.requests.created[0]).not.toHaveProperty('enabled');expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('status')).toContainText('saved paused');
   await page.getByRole('button',{name:'Activate follow-up',exact:true}).click();
@@ -122,6 +126,49 @@ test('immediate sharing previews only identity fields and edits do not activate 
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
   expect(f.requests.updated).toHaveLength(1);expect(f.requests.updated[0]).toMatchObject({accountId:accounts[0].id,sendTiming:'IMMEDIATE'});expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('button',{name:'Activate follow-up',exact:true})).toBeVisible();
+});
+
+test('persists Test mode independently of activation and preserves it when editing a flow',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const f=await workspace(page,{rules:[rule()]});await page.goto('/whatsapp-followups');
+  const card=page.getByRole('article'),toggle=card.getByRole('switch',{name:'Test mode',exact:true});
+  await expect(toggle).toHaveAttribute('aria-checked','false');await expect(card.getByText('OFF',{exact:true})).toBeVisible();
+  await toggle.click();await expect(toggle).toHaveAttribute('aria-checked','true');await expect(toggle).toBeEnabled();
+  expect(f.requests.testMode).toEqual([{id:'saved-flow',testMode:true}]);expect(f.requests.enabled).toEqual([]);
+  await expect(card.getByText('ON',{exact:true})).toBeVisible();await expect(card.getByText('Paused',{exact:true})).toBeVisible();
+  await expect(card).toContainText('On starts real greetings, questions, and lead sharing for any new incoming direct message.');
+  await expect(card).toContainText('This flow is paused. Activate it before testing');await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.reload();await expect(toggle).toHaveAttribute('aria-checked','true');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await page.screenshot({path:test.info().outputPath('followup-test-mode-mobile.png'),fullPage:true});
+  await card.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('Test mode is on: any new incoming direct message can start this flow.');
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await expect(dialog).toContainText('On · any new direct message');
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.updated[0]).not.toHaveProperty('testMode');expect(f.rules[0].testMode).toBe(true);expect(f.requests.enabled).toEqual([]);
+  await card.getByRole('button',{name:'Activate follow-up',exact:true}).click();await expect(card.getByText('Active',{exact:true})).toBeVisible();
+  await expect(page.getByRole('status')).toContainText('Follow-up activated in Test mode.');
+  expect(f.requests.enabled).toEqual([{id:'saved-flow',enabled:true}]);
+  await toggle.click();await expect(toggle).toHaveAttribute('aria-checked','false');await expect(toggle).toBeEnabled();
+  await expect(card).toContainText('Off starts only new Meta or Instagram ad enquiries.');await expect(card.getByText('Active',{exact:true})).toBeVisible();
+  expect(f.requests.testMode).toEqual([{id:'saved-flow',testMode:true},{id:'saved-flow',testMode:false}]);expect(f.requests.enabled).toEqual([{id:'saved-flow',enabled:true}]);
+  await page.reload();await expect(toggle).toHaveAttribute('aria-checked','false');await expect(card.getByText('Active',{exact:true})).toBeVisible();
+});
+
+test('an open editor cannot restore Test mode after another tab turns it off',async({page})=>{
+  const f=await workspace(page,{rules:[{...rule(),testMode:true}]});await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('Test mode is on:');
+  const other=await page.context().newPage(),otherWorkspace=await workspace(other,{rules:f.rules});await other.goto('/whatsapp-followups');
+  await other.getByRole('switch',{name:'Test mode',exact:true}).click();await expect(other.getByRole('switch',{name:'Test mode',exact:true})).toHaveAttribute('aria-checked','false');
+  expect(otherWorkspace.requests.testMode).toEqual([{id:'saved-flow',testMode:false}]);
+  await dialog.getByLabel('Follow-up name',{exact:true}).fill('Updated property flow');
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.updated[0]).not.toHaveProperty('testMode');expect(f.rules[0].testMode).toBe(false);
+  await expect(page.getByRole('switch',{name:'Test mode',exact:true})).toHaveAttribute('aria-checked','false');expect(f.requests.enabled).toEqual([]);
+  await other.close();
 });
 
 test('shows answers and ad context, permits manual pause, and never offers resume for an opted-out lead',async({page})=>{

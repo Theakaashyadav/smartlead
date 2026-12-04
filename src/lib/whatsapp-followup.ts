@@ -11,7 +11,7 @@ import {FOLLOWUP_OPT_OUT_WORDS,type FollowupConfig,type FollowupRule,type Follow
 export {ensureWhatsAppFollowupStorage} from './whatsapp-followup-storage';
 
 type Tx=Prisma.TransactionClient;
-type Snapshot=FollowupConfig&{revision:string;ruleName:string};
+type Snapshot=FollowupConfig&{revision:string;ruleName:string;testModeActivatedAt?:number|null};
 type Conversation=WhatsAppFollowupConversation;
 type Outgoing=WhatsAppFollowupMessage;
 const json=(value:unknown)=>JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -23,6 +23,7 @@ const questionSchema=z.object({id:z.string().trim().min(1).max(100),text:z.strin
 const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000)});
 const configSchema=z.object({
   accountId:z.string().trim().min(1).max(200),name:z.string().trim().min(1).max(100),fallbackProject:z.string().trim().min(1).max(120),
+  testMode:z.boolean().default(false),
   greeting:z.string().trim().min(1).max(2000),completionMessage:z.string().trim().max(2000).default(''),
   questions:z.array(questionSchema).min(1).max(20),sendTiming:z.enum(['IMMEDIATE','AFTER_ANSWERS']),
   recipients:z.array(recipientSchema).min(1).max(100),executiveNotificationPhone:whatsappDestinationSchema.transform(value=>value||null),notificationPhone:whatsappDestinationSchema.transform(value=>value||null),
@@ -41,7 +42,7 @@ async function transact<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
   }
   throw new Error('Follow-up transaction retry exhausted');
 }
-const snapshot=(value:Prisma.JsonValue)=>value as unknown as Snapshot;
+const snapshot=(value:Prisma.JsonValue)=>{const config=value as unknown as Snapshot;return {...config,testMode:config.testMode===true};};
 const answers=(conversation:Conversation)=>(conversation.answers||[]) as unknown as FollowupAnswer[];
 const cleanName=(name:string|null|undefined,phone:string)=>(name||'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150)||phone;
 function render(text:string,conversation:Pick<Conversation,'name'|'project'|'phone'>){return text.replaceAll('{name}',conversation.name===conversation.phone?'there':conversation.name).replaceAll('{project}',conversation.project).replaceAll('{phone}',conversation.phone);}
@@ -127,7 +128,7 @@ async function consumeAnswer(tx:Tx,conversation:Conversation){
 
 export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
   const from=phoneSchema.safeParse(event.from);
-  if(!from.success||!event.messageId||!Number.isFinite(event.timestamp)||event.timestamp>Date.now()+300000)return;
+  if(event.from.includes('@')||!from.success||!event.messageId||!Number.isFinite(event.timestamp)||event.timestamp>Date.now()+300000)return;
   await ensureWhatsAppFollowupStorage();
   const sender=await db.sender.findFirst({where:{id:event.accountId,provider:'WEB',status:{notIn:['DISCONNECTED','DISCONNECTING']}}});
   if(!sender||sender.phone===from.data)return;
@@ -140,13 +141,18 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     // The rule row serializes simultaneous first inquiries from the same account.
     await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
     let conversation=await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data},orderBy:{startedAt:'desc'}});
-    const repeat=conversation?.status==='COMPLETED'&&event.ad&&event.timestamp-conversation.lastInboundAt.getTime()>=windowMs;
+    const config=snapshot(rule.config);
+    const testInquiry=config.testMode&&observed.getTime()>=(config.testModeActivatedAt??rule.activatedAt?.getTime()??0);
+    // A finished test can be repeated once every queued send or review is settled.
+    // Active, paused, and opted-out conversations always keep their current flow.
+    const repeat=conversation?.status==='COMPLETED'&&(testInquiry
+      ?observed.getTime()>=Math.max((conversation.completedAt||conversation.lastInboundAt).getTime(),conversation.lastOutboundAt?.getTime()||0)&&!await tx.whatsAppFollowupMessage.findFirst({where:{conversationId:conversation.id,status:{notIn:['SUBMITTED','CANCELLED']}},select:{id:true}})
+      :!!event.ad&&event.timestamp-conversation.lastInboundAt.getTime()>=windowMs);
     const creating=!conversation||!!repeat;
     if(creating){
-      if(!rule.enabled||!event.ad||!rule.activatedAt||event.timestamp+999<rule.activatedAt.getTime())return;
+      if(!rule.enabled||!event.ad&&!testInquiry||!rule.activatedAt||event.timestamp+999<rule.activatedAt.getTime())return;
       if(await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data,status:'OPTED_OUT'},select:{id:true}}))return;
-      const config=snapshot(rule.config);
-      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:json(event.ad),config:json(config),answers:[],lastInboundAt:timestamp}});
+      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(event.ad):null,config:json(config),answers:[],lastInboundAt:timestamp}});
     }
     if(!conversation)return;
     await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
@@ -331,16 +337,32 @@ export async function whatsappFollowupAction(path:string[],method:string,request
     return {rules:await Promise.all(rules.map(publicRule)),conversations:await Promise.all(conversations.map(publicConversation)),total,page,pageSize:25,summary:{total:count(summary.map(s=>s.status)),waiting:count(['ASKING','WAITING_ANSWER']),completed:count(['COMPLETED']),needsReview}} satisfies FollowupState;
   }
   if(!path.length&&method==='POST'||path.length===1&&method==='PUT'){
-    const config=configSchema.parse(await input());
+    const body=await input(),config=configSchema.parse(body);
     const account=await db.sender.findFirst({where:{id:config.accountId,organizationId,provider:'WEB'}});
     if(!account)throw new AppError(404,'WhatsApp account not found.');
     const existing=path[0]?await ruleFor(path[0],organizationId):null;
     if(existing&&existing.senderId!==config.accountId)throw new AppError(400,'An existing setup keeps its WhatsApp account. Create a setup for the other account.');
     if(!existing&&await db.whatsAppFollowupRule.findUnique({where:{senderId:config.accountId}}))throw new AppError(409,'This account already has a follow-up setup. Edit its existing setup.');
-    const value=json({...config,revision:opaqueToken(),ruleName:config.name});
     let rule:WhatsAppFollowupRule;
-    try{rule=existing?await db.whatsAppFollowupRule.update({where:{id:existing.id},data:{name:config.name,config:value,version:{increment:1}}}):await db.whatsAppFollowupRule.create({data:{organizationId,senderId:config.accountId,name:config.name,config:value}});}catch(error){if((error as {code?:string}).code==='P2002')throw new AppError(409,'This account already has a follow-up setup. Edit its existing setup.');throw error;}
+    try{rule=existing?await transact(async tx=>{
+      const current=await tx.whatsAppFollowupRule.findFirst({where:{id:existing.id,organizationId}});
+      if(!current)throw new AppError(404,'WhatsApp follow-up not found.');
+      const previous=snapshot(current.config),testMode=Object.hasOwn(body,'testMode')?config.testMode:previous.testMode;
+      const testModeActivatedAt=testMode?(previous.testMode?previous.testModeActivatedAt??current.activatedAt?.getTime()??Date.now():Date.now()):null;
+      return tx.whatsAppFollowupRule.update({where:{id:current.id},data:{name:config.name,config:json({...config,testMode,testModeActivatedAt,revision:opaqueToken(),ruleName:config.name}),version:{increment:1}}});
+    }):await db.whatsAppFollowupRule.create({data:{organizationId,senderId:config.accountId,name:config.name,config:json({...config,testModeActivatedAt:config.testMode?Date.now():null,revision:opaqueToken(),ruleName:config.name})}});}catch(error){if((error as {code?:string}).code==='P2002')throw new AppError(409,'This account already has a follow-up setup. Edit its existing setup.');throw error;}
     await audit(user.id,existing?'UPDATE_WHATSAPP_FOLLOWUP':'CREATE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);return publicRule(rule);
+  }
+  if(path.length===2&&path[1]==='test-mode'&&method==='PUT'){
+    const {testMode}=z.object({testMode:z.boolean()}).strict().parse(await input());
+    const updated=await transact(async tx=>{
+      const rule=await tx.whatsAppFollowupRule.findFirst({where:{id:path[0],organizationId}});
+      if(!rule)throw new AppError(404,'WhatsApp follow-up not found.');
+      const previous=snapshot(rule.config);
+      const testModeActivatedAt=testMode?(previous.testMode?previous.testModeActivatedAt??rule.activatedAt?.getTime()??Date.now():Date.now()):null;
+      return tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{config:json({...previous,testMode,testModeActivatedAt}),version:{increment:1}}});
+    });
+    await audit(user.id,testMode?'ENABLE_WHATSAPP_FOLLOWUP_TEST_MODE':'DISABLE_WHATSAPP_FOLLOWUP_TEST_MODE','whatsapp-followup',updated.id);return publicRule(updated);
   }
   if(path.length===2&&path[1]==='enabled'&&method==='PUT'){
     const rule=await ruleFor(path[0],organizationId),{enabled}=z.object({enabled:z.boolean()}).parse(await input());

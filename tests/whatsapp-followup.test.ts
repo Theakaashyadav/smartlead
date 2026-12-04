@@ -63,6 +63,158 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
 
 describe('WhatsApp lead questionnaires',()=>{
+  it('defaults old setups to normal mode and persists a test toggle without activating or changing existing work',async()=>{
+    const f=await fixture({},false);
+    expect(f.rule).toMatchObject({enabled:false,testMode:false,activatedAt:null});
+    const saved=await db.whatsAppFollowupRule.findUniqueOrThrow({where:{id:f.rule.id}});
+    expect(saved.config).toMatchObject({testMode:false});
+    const legacy=JSON.parse(JSON.stringify(saved.config));delete legacy.testMode;
+    await db.whatsAppFollowupRule.update({where:{id:saved.id},data:{config:legacy}});
+    expect((await f.call<FollowupState>([])).rules[0].testMode).toBe(false);
+    await db.setting.delete({where:{key:'simple:worker'}});
+    const toggled=await f.call<FollowupRule>([f.rule.id,'test-mode'],'PUT',{testMode:true});
+    expect(toggled).toMatchObject({testMode:true,enabled:false,activatedAt:null});
+    const persisted=await db.whatsAppFollowupRule.findUniqueOrThrow({where:{id:f.rule.id}});
+    expect(persisted.config).toMatchObject({...legacy,testMode:true,testModeActivatedAt:Date.now()});
+    expect(persisted.version).toBe(saved.version+1);
+    await f.incoming({ad:undefined});expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    expect(await db.whatsAppFollowupMessage.count()).toBe(0);
+    const edited=await f.call<FollowupRule>([f.rule.id],'PUT',{...f.config,name:'Edited by an older client'});
+    expect(edited).toMatchObject({testMode:true,enabled:false});
+    expect((await f.call<FollowupState>([])).rules[0].testMode).toBe(true);
+    const explicit=await f.call<FollowupRule>([f.rule.id],'PUT',{...f.config,testMode:false});
+    expect(explicit.testMode).toBe(false);
+    expect(await db.auditLog.count({where:{action:'ENABLE_WHATSAPP_FOLLOWUP_TEST_MODE',entityId:f.rule.id}})).toBe(1);
+  });
+
+  it('accepts only boolean test toggles from this setup’s organisation administrator',async()=>{
+    const f=await fixture();
+    for(const body of [{},{testMode:'true'},{testMode:1},{testMode:null},{testMode:true,enabled:true}]){
+      await expect(f.call([f.rule.id,'test-mode'],'PUT',body)).rejects.toMatchObject({name:'ZodError'});
+    }
+    await expect(f.call([f.rule.id],'PUT',{...f.config,testMode:'true'})).rejects.toMatchObject({name:'ZodError'});
+    await expect(f.call([f.rule.id,'test-mode'],'PUT',{testMode:true},f.foreignUser)).rejects.toMatchObject({status:404});
+    await expect(f.call(['missing','test-mode'],'PUT',{testMode:true})).rejects.toMatchObject({status:404});
+    const manager=await db.user.create({data:{organizationId:f.user.organizationId,name:'Manager',role:'MANAGER',passwordHash:'unused'}});
+    await expect(f.call([f.rule.id,'test-mode'],'PUT',{testMode:true},manager)).rejects.toMatchObject({status:403});
+    expect((await f.call<FollowupState>([])).rules[0].testMode).toBe(false);
+    expect((await f.call<FollowupState>([],'GET',undefined,f.foreignUser)).rules).toEqual([]);
+  });
+
+  it('starts only fresh direct messages while test mode and the setup are both enabled',async()=>{
+    const f=await fixture({},false);
+    await f.incoming({ad:undefined});
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:true});
+    await f.incoming({ad:undefined});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    advance();await f.activate();
+    await f.incoming({ad:undefined,timestamp:start-60000});
+    await f.incoming({ad:undefined,from:f.sender.phone!});
+    await f.incoming({ad:undefined,from:'120000000@g.us'});
+    await f.incoming({ad:undefined,timestamp:Date.now()+10*60000});
+    await f.incoming({ad:undefined,accountId:f.foreignSender.id});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    advance();const fresh=await f.incoming({ad:undefined});
+    await receiveFollowupMessage(fresh);
+    const lead=await f.conversation();
+    expect(lead).toMatchObject({name:'Yash Patne',project:'Fallback project',ad:null,status:'ASKING',answers:[]});
+    expect(lead.config).toMatchObject({testMode:true});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:false});
+    advance();await f.incoming({ad:undefined,from:'+919800000002'});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    await f.incoming({from:'+919800000002'});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+  });
+
+  it('does not replay a plain inquiry captured before test mode was enabled or reset its cutoff on an idempotent toggle',async()=>{
+    const f=await fixture();advance();
+    const beforeMode=f.event({ad:undefined}),normalAd=f.event({from:'+919800000002'});
+    advance();await f.call([f.rule.id,'test-mode'],'PUT',{testMode:true});
+    await receiveFollowupMessage(beforeMode);expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await receiveFollowupMessage(normalAd);expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    const eligible=f.event({ad:undefined});
+    advance();await f.call([f.rule.id,'test-mode'],'PUT',{testMode:true});
+    await receiveFollowupMessage(eligible);expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:false});
+    const whileOff=f.event({ad:undefined,from:'+919800000003'});
+    advance();await f.call([f.rule.id],'PUT',{...f.config,testMode:true});
+    await receiveFollowupMessage(whileOff);expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    advance();await f.incoming({ad:undefined,from:'+919800000003'});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(3);
+  });
+
+  it('keeps test greetings, sequential answers, handoff, notifications, and paused conversations working after toggling off',async()=>{
+    const f=await fixture({testMode:true});advance();await f.incoming({ad:undefined});
+    const lead=await f.conversation(),originalConfig=lead.config;
+    await f.dispatch('GREETING');await f.dispatch('QUESTION',lead.id,0);
+    expect(f.sent[0].body).toContain('Hello Yash Patne, welcome to Fallback project.');
+    await f.call(['conversations',lead.id,'paused'],'PUT',{paused:true});
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:false});
+    await f.reply('70 lakh');await maintain();
+    expect(await f.conversation()).toMatchObject({id:lead.id,status:'PAUSED',answers:[],config:originalConfig});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    await f.call(['conversations',lead.id,'paused'],'PUT',{paused:false});await maintain();
+    expect(await f.conversation()).toMatchObject({id:lead.id,status:'ASKING',questionIndex:1});
+    await f.dispatch('QUESTION',lead.id,1);await f.reply('Noida');
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',questionIndex:2});
+    const body=decrypt((await f.outgoing('LEAD')).encryptedBody);
+    expect(body).toContain('Project – *Fallback project*');
+    expect(body).toContain('Name: *Yash Patne*');expect(body).toContain(lead.phone);
+    expect(body).toContain('What is your budget?\n70 lakh');expect(body).toContain('Which city are you looking in?\nNoida');
+    await f.dispatch('THANKS');await f.dispatch('LEAD');await f.dispatch('EXECUTIVE');await f.dispatch('OWNER');
+    expect(f.sent.slice(-3).map(message=>message.to)).toEqual(['+919876543219','+919876543216','+919876543217']);
+    expect(await f.conversation()).toMatchObject({forwardStatus:'SUBMITTED',config:originalConfig});
+  });
+
+  it('can rerun a completed test after its entire outbox settles and restores normal ad repeat rules when turned off',async()=>{
+    const f=await fixture({testMode:true,questions:[{id:'city',text:'Which city?'}]});
+    advance();await f.incoming({ad:undefined});const first=await f.conversation();
+    await f.dispatch('GREETING');await f.dispatch('QUESTION',first.id,0);await f.reply('Noida');
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED'});
+    await f.reply('Try again while messages are queued');
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    const capturedDuringHandoff=f.event({body:'One more detail before the handoff finishes',ad:undefined});
+    await f.dispatch('THANKS');await f.dispatch('LEAD');await f.dispatch('EXECUTIVE');
+    const owner=await f.outgoing('OWNER');
+    await dispatchFollowupMessage(owner.id,f.user.organizationId,{sendMessage:async()=>{throw new Error('Receipt lost');}} as unknown as WhatsAppProvider);
+    await f.reply('Try again while a notification needs review');
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    await f.call(['messages',owner.id,'resolve'],'PUT',{resolution:'SENT'});
+    await receiveFollowupMessage(capturedDuringHandoff);
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    await f.reply('Try again now');
+    const second=await f.conversation();
+    expect(second.id).not.toBe(first.id);expect(second).toMatchObject({status:'ASKING',answers:[]});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    await f.reply('Another message before the question');
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    expect((await f.conversation()).answers).toEqual([]);
+    await f.dispatch('GREETING');await f.dispatch('QUESTION',second.id,0);await f.reply('Delhi');
+    await f.dispatch('THANKS');await f.dispatch('LEAD');await f.dispatch('EXECUTIVE');await f.dispatch('OWNER');
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:false});
+    await f.reply('An ordinary message after test mode is off');advance();await f.incoming();
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    advance(25*60*60000);await f.incoming({ad:undefined});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    advance(25*60*60000);await f.incoming();
+    expect(await db.whatsAppFollowupConversation.count()).toBe(3);
+    expect(await f.conversation()).toMatchObject({status:'ASKING',project:'Sunrise Residences'});
+  });
+
+  it('keeps STOP permanent in test mode, including a first inquiry that opts out',async()=>{
+    const f=await fixture({testMode:true,sendTiming:'IMMEDIATE'});
+    advance();await f.incoming({ad:undefined,body:'STOP!'});
+    expect(await f.conversation()).toMatchObject({status:'OPTED_OUT'});
+    expect(await db.whatsAppFollowupMessage.count()).toBe(0);
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:false});
+    await f.call([f.rule.id,'test-mode'],'PUT',{testMode:true});
+    advance(25*60*60000);await f.incoming({ad:undefined});advance();await f.incoming();
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    expect(await db.whatsAppFollowupMessage.count()).toBe(0);
+    expect(await f.conversation()).toMatchObject({status:'OPTED_OUT'});
+  });
+
   it('saves inactive and ignores old, ordinary, own-account, and far-future messages',async()=>{
     const f=await fixture({},false);
     expect(f.rule).toMatchObject({enabled:false,activatedAt:null,conversationCount:0});

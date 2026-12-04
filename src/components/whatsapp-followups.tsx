@@ -23,7 +23,7 @@ const defaultConfig=(accountId=''):FollowupConfig=>({
   greeting:FOLLOWUP_DEFAULT_GREETING,
   completionMessage:FOLLOWUP_DEFAULT_COMPLETION,
   questions:[{id:crypto.randomUUID(),text:''}],sendTiming:'AFTER_ANSWERS',recipients:[],
-  executiveNotificationPhone:null,notificationPhone:null,adMappings:[],reminderAfterMinutes:30,maxReminders:0,
+  executiveNotificationPhone:null,notificationPhone:null,adMappings:[],reminderAfterMinutes:30,maxReminders:0,testMode:false,
 });
 
 function normalizeDestination(value:string){
@@ -47,6 +47,7 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
   const [notice,setNotice]=useState('');
   const [loading,setLoading]=useState(false);
   const [changing,setChanging]=useState<string|null>(null);
+  const [testChanging,setTestChanging]=useState<string|null>(null);
   const [editor,setEditor]=useState<FollowupRule|'new'|null>(null);
   const [selectedConversation,setSelectedConversation]=useState<string|null>(null);
   const generation=useRef(0);
@@ -73,24 +74,36 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
   },[reload]);
 
   async function toggleRule(rule:FollowupRule){
-    if(changing)return;
+    if(changing||testChanging)return;
     setChanging(rule.id);setError('');setNotice('');
     try{
       await api(`simple/whatsapp-followups/${encodeURIComponent(rule.id)}/enabled`,'PUT',{enabled:!rule.enabled});
       await reload();
-      setNotice(rule.enabled?'Follow-up paused. Existing conversations are held until you activate this flow again.':'Follow-up activated for new ad enquiries. Existing chats are not scanned.');
+      setNotice(rule.enabled?'Follow-up paused. Existing conversations are held until you activate this flow again.':rule.testMode?'Follow-up activated in Test mode. Any new incoming direct message can start real greetings, questions, and lead sharing. Old chat history is not scanned.':'Follow-up activated for new Meta or Instagram ad enquiries. Old chat history is not scanned.');
     }catch(error){setError(message(error));}finally{setChanging(null);}
+  }
+
+  async function toggleTestMode(rule:FollowupRule){
+    if(changing||testChanging)return;
+    const testMode=!rule.testMode;
+    setTestChanging(rule.id);setError('');setNotice('');
+    try{
+      await api(`simple/whatsapp-followups/${encodeURIComponent(rule.id)}/test-mode`,'PUT',{testMode});
+      setData(current=>current?{...current,rules:current.rules.map(item=>item.id===rule.id?{...item,testMode}:item)}:current);
+      await reload();
+      setNotice(testMode?`Test mode is on. New incoming direct messages can start real greetings, questions, and lead sharing.${rule.enabled?'':' This flow is still paused; activate it before testing.'}`:'Test mode is off. Only new Meta or Instagram ad enquiries start this flow. Its activation setting is unchanged.');
+    }catch(error){setError(message(error));}finally{setTestChanging(null);}
   }
 
   const availableAccounts=accounts.filter(account=>!data?.rules.some(rule=>rule.accountId===account.id));
   const conversations=(data?.conversations||[]).filter(conversation=>`${conversation.name} ${conversation.phone} ${conversation.project}`.toLowerCase().includes(search.trim().toLowerCase()));
   return <section className="whatsapp-followups">
     <div className="wf-heading">
-      <div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>WhatsApp lead follow-ups</h1><p>Welcome new ad enquiries, collect their answers one question at a time, and share the lead with your team.</p></div>
+      <div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>WhatsApp lead follow-ups</h1><p>Welcome incoming leads, collect their answers one question at a time, and share the lead with your team.</p></div>
       <Button variant="primary" disabled={!data||!availableAccounts.length} onClick={()=>{setNotice('');setEditor('new');}}><Plus size={17}/>Create follow-up</Button>
     </div>
-    <div className="wf-explainer" aria-label="How WhatsApp follow-ups work"><span><MessageCircle size={16}/>New ad enquiry</span><ArrowRight size={14}/><span>Greeting</span><ArrowRight size={14}/><span><ListChecks size={16}/>Ask, then wait for each answer</span><ArrowRight size={14}/><span><Send size={15}/>Share with your team</span></div>
-    <p className="wf-note">Only new individual chats with ad information start automatically. Older chats and groups are not contacted. Each WhatsApp account has its own follow-up flow.</p>
+    <div className="wf-explainer" aria-label="How WhatsApp follow-ups work"><span><MessageCircle size={16}/>New enquiry</span><ArrowRight size={14}/><span>Greeting</span><ArrowRight size={14}/><span><ListChecks size={16}/>Ask, then wait for each answer</span><ArrowRight size={14}/><span><Send size={15}/>Share with your team</span></div>
+    <p className="wf-note">With Test mode off, new individual chats require Meta or Instagram ad information. With Test mode on, any new incoming direct message can start a real follow-up. Old chat history and groups are not contacted.</p>
     {!workerRunning&&<p role="status" className="alert info">{workerMessage||'The WhatsApp connection service is offline. Automation resumes when the service is ready.'}</p>}
     {error&&<p role="alert" className="alert error">{error}</p>}
     {loadError&&<p role="alert" className="alert error">{loadError}</p>}
@@ -105,15 +118,20 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
             <div className="wf-card-top"><div className="wf-card-icon"><ListChecks size={23}/></div><div className="wf-card-title"><h2>{rule.name}</h2><p><MessageCircle size={13}/>{account?whatsappAccountLabel(account):'WhatsApp account unavailable'}</p></div><span className={`wf-state ${rule.enabled&&ready?'active':''}`}>{rule.enabled?ready?'Active':'Waiting for account':'Paused'}</span></div>
             <div className="wf-card-facts"><div><small>Questions</small><strong>{rule.questions.length} · one at a time</strong></div><div><small>Share the lead</small><strong>{rule.sendTiming==='IMMEDIATE'?'Immediately':'After all answers'}</strong></div><div><small>Project fallback</small><strong>{rule.fallbackProject}</strong></div><div><small>New leads</small><strong>{rule.conversationCount}</strong></div></div>
             <p className="wf-card-copy">{rule.recipients.map(recipient=>`${recipient.name} (${recipient.leadCount} ${recipient.leadCount===1?'lead':'leads'})`).join(' → ')}{rule.recipients.length>1?' → repeat':''}</p>
+            <div className={`wf-test-mode ${rule.testMode?'enabled':''}`}>
+              <div className="wf-test-mode-heading"><strong>Test mode <span>{rule.testMode?'ON':'OFF'}</span></strong><button type="button" className="wf-test-switch" role="switch" aria-label="Test mode" aria-checked={!!rule.testMode} aria-describedby={`followup-test-mode-${rule.id}`} aria-busy={testChanging===rule.id} disabled={!!changing||!!testChanging} onClick={()=>void toggleTestMode(rule)}><span/></button></div>
+              <p id={`followup-test-mode-${rule.id}`}>{rule.testMode?'On starts real greetings, questions, and lead sharing for any new incoming direct message.':'Off starts only new Meta or Instagram ad enquiries.'}</p>
+              <small>{rule.enabled?'Flow activation stays separate from this switch.':'This flow is paused. Activate it before testing; this switch does not activate it.'}</small>
+            </div>
             {!ready&&<p className="wf-card-copy">Reconnect this account to send greetings, questions, and lead notifications.</p>}
-            <div className="wf-card-actions"><Button onClick={()=>{setNotice('');setEditor(rule);}}>Edit follow-up</Button><Button variant={rule.enabled?'secondary':'primary'} busy={changing===rule.id} disabled={!!changing||!rule.enabled&&(!ready||!workerRunning)} onClick={()=>void toggleRule(rule)}>{rule.enabled?<Pause size={15}/>:<Play size={15}/>} {rule.enabled?'Pause follow-up':'Activate follow-up'}</Button><Button variant="ghost" onClick={()=>{setRuleFilter(rule.id);setPage(1);setTab('leads');}}>View leads<ArrowRight size={14}/></Button></div>
+            <div className="wf-card-actions"><Button disabled={!!changing||!!testChanging} onClick={()=>{setNotice('');setEditor(rule);}}>Edit follow-up</Button><Button variant={rule.enabled?'secondary':'primary'} busy={changing===rule.id} disabled={!!changing||!!testChanging||!rule.enabled&&(!ready||!workerRunning)} onClick={()=>void toggleRule(rule)}>{rule.enabled?<Pause size={15}/>:<Play size={15}/>} {rule.enabled?'Pause follow-up':'Activate follow-up'}</Button><Button variant="ghost" onClick={()=>{setRuleFilter(rule.id);setPage(1);setTab('leads');}}>View leads<ArrowRight size={14}/></Button></div>
           </article>;
         })}</div>
         {!availableAccounts.length&&<p className="wf-note">Every linked account has a flow. <Link className="inline-link" href="/whatsapp">Add another WhatsApp account</Link> to create another flow.</p>}
       </>:<div className="wf-empty"><ListChecks size={36}/><h2>Create your first follow-up</h2><p>Choose an account, write the greeting and questions, then select the recipients for your new leads. Saved flows stay paused until you activate them.</p><Button variant="primary" onClick={()=>setEditor('new')}><Plus size={16}/>Create follow-up</Button></div>:<>
         <div className="wf-summary" aria-label="Lead follow-up overview"><span><strong>{data.summary.total}</strong> leads</span><span><strong>{data.summary.waiting}</strong> waiting for answers</span><span><strong>{data.summary.completed}</strong> complete</span><span><strong>{data.summary.needsReview}</strong> need review</span></div>
         <div className="wf-toolbar"><SearchInput value={search} onChange={setSearch} placeholder="Search this page by name, phone or project"/><Select aria-label="Filter leads by follow-up flow" value={ruleFilter} onChange={event=>{setRuleFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All follow-up flows</option>{data.rules.map(rule=><option key={rule.id} value={rule.id}>{rule.name}</option>)}</Select><Select aria-label="Filter leads by question status" value={statusFilter} onChange={event=>{setStatusFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All question statuses</option>{Object.entries(questionStates).map(([status,title])=><option key={status} value={status}>{title}</option>)}</Select></div>
-        {!conversations.length?<div className="wf-empty"><MessageCircle size={34}/><h2>{search||ruleFilter||statusFilter?'No matching leads':'Waiting for new ad enquiries'}</h2><p>{search||ruleFilter||statusFilter?'Try another search or filter.':'New leads appear after a flow is activated and an ad enquiry arrives on its WhatsApp account.'}</p></div>:<div className="wf-lead-list">{conversations.map(conversation=><article className="wf-lead" key={conversation.id}>
+        {!conversations.length?<div className="wf-empty"><MessageCircle size={34}/><h2>{search||ruleFilter||statusFilter?'No matching leads':'Waiting for new enquiries'}</h2><p>{search||ruleFilter||statusFilter?'Try another search or filter.':'Activate a flow, then receive an ad enquiry or send a new direct message to its account while Test mode is on.'}</p></div>:<div className="wf-lead-list">{conversations.map(conversation=><article className="wf-lead" key={conversation.id}>
           <div><strong>{conversation.name}</strong><small>{conversation.phone}</small></div><div><strong>{conversation.project}</strong><small>{conversation.ruleName} · {dateTime(conversation.startedAt)}</small></div><div><span className={`wf-state ${stateClass(conversation.status)}`}>{questionStates[conversation.status]}</span><small>{answeredCount(conversation)} / {conversation.questions.length} answers · {sharingStates[conversation.forwardStatus]}</small></div><Button onClick={()=>setSelectedConversation(conversation.id)}><Eye size={14}/>View lead</Button>
         </article>)}</div>}
         {(data.total>data.pageSize||page>1)&&<div className="wf-pagination"><span>Page {data.page} of {Math.max(1,Math.ceil(data.total/data.pageSize))} · {data.total} leads</span><div className="row"><Button disabled={page<=1||loading} onClick={()=>{setPage(value=>value-1);setSearch('');}}>Previous</Button><Button disabled={page*data.pageSize>=data.total||loading} onClick={()=>{setPage(value=>value+1);setSearch('');}}>Next</Button></div></div>}
@@ -162,7 +180,7 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
   const [draft,setDraft]=useState<FollowupConfig>(()=>rule?{
     accountId:rule.accountId,name:rule.name,fallbackProject:rule.fallbackProject,greeting:rule.greeting,completionMessage:rule.completionMessage,
     questions:rule.questions.map(question=>({...question})),sendTiming:rule.sendTiming,recipients:rule.recipients.map(recipient=>({...recipient})),
-    executiveNotificationPhone:rule.executiveNotificationPhone,notificationPhone:rule.notificationPhone,adMappings:rule.adMappings.map(mapping=>({...mapping})),reminderAfterMinutes:rule.reminderAfterMinutes,maxReminders:rule.maxReminders,
+    executiveNotificationPhone:rule.executiveNotificationPhone,notificationPhone:rule.notificationPhone,adMappings:rule.adMappings.map(mapping=>({...mapping})),reminderAfterMinutes:rule.reminderAfterMinutes,maxReminders:rule.maxReminders,testMode:rule.testMode??false,
   }:defaultConfig(availableAccounts.length===1?availableAccounts[0].id:''));
   const [step,setStep]=useState(0);
   const [busy,setBusy]=useState(false);
@@ -228,6 +246,8 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
       const notificationPhone=normalizeDestination(draft.notificationPhone||'');
       if(draft.recipients.some(recipient=>recipient.phone===executiveNotificationPhone||recipient.phone===notificationPhone))throw new Error('Choose notification destinations separately from the lead recipients.');
       const config:FollowupConfig={...draft,name:draft.name.trim(),fallbackProject:draft.fallbackProject.trim(),greeting:draft.greeting.trim(),completionMessage:draft.completionMessage.trim(),questions:draft.questions.map(question=>({...question,text:question.text.trim()})),recipients:draft.recipients.map(recipient=>({...recipient,name:recipient.name.trim(),leadCount:Number(recipient.leadCount)})),adMappings:draft.adMappings.map(mapping=>({match:mapping.match.trim(),project:mapping.project.trim()})),executiveNotificationPhone,notificationPhone};
+      // Test mode has its own action; an older editor must not overwrite another tab's switch.
+      if(rule)delete config.testMode;
       setBusy(true);
       await api(rule?`simple/whatsapp-followups/${encodeURIComponent(rule.id)}`:'simple/whatsapp-followups',rule?'PUT':'POST',config);
       await onSaved();
@@ -241,7 +261,7 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
       {step===0?<>
         <Field label="Follow-up name"><input required autoFocus maxLength={100} placeholder="For example, Property ad enquiries" value={draft.name} onChange={event=>update({name:event.target.value})}/></Field>
         <Field label="WhatsApp account for follow-up" hint={rule?'The account stays fixed for this flow. Configure another linked account with its own flow.':'Contacts, groups, replies, and lead sharing all use this account.'}><Select aria-label="WhatsApp account for follow-up" required disabled={!!rule} value={draft.accountId} onChange={event=>changeAccount(event.target.value)}><option value="">Choose a WhatsApp account</option>{(rule?accounts:availableAccounts).map(account=><option key={account.id} value={account.id}>{whatsappAccountLabel(account)}{account.status!=='CONNECTED'?' · Not connected':''}</option>)}</Select></Field>
-        <p className="wf-note">Starts only for new Meta or Instagram ad enquiries. Previous chats, your own messages, and group messages never start a flow.</p>
+        <p className="wf-note">Test mode {draft.testMode?'is on: any new incoming direct message can start this flow.':'is off: only new Meta or Instagram ad enquiries start this flow. You can turn Test mode on from the saved flow’s card.'} Old chat history, your own messages, and groups never start a flow.</p>
         {account&&!connected&&<p role="status" className="alert info">This account is not connected. You can save the setup now and reconnect it before activating. <Link href="/whatsapp" className="inline-link">Manage WhatsApp accounts</Link></p>}
         <Field label="Fallback project name" hint="Uses the ad project mapping or ad title when available. Image-only creatives need a mapping or fallback name."><input required maxLength={120} placeholder="Project or client name" value={draft.fallbackProject} onChange={event=>update({fallbackProject:event.target.value})}/></Field>
         <div className="wf-ad-map-list"><h3>Match ads to project names</h3><p className="wf-note">Optional: map an ad ID, ad link, or title to your preferred project name.</p>{draft.adMappings.map((mapping,index)=><div className="wf-ad-map" key={index}><Field label={`Ad match ${index+1}`}><input required maxLength={500} placeholder="Ad ID, link, or title" value={mapping.match} onChange={event=>update({adMappings:draft.adMappings.map((item,i)=>i===index?{...item,match:event.target.value}:item)})}/></Field><Field label={`Project for ad ${index+1}`}><input required maxLength={120} placeholder="Project name" value={mapping.project} onChange={event=>update({adMappings:draft.adMappings.map((item,i)=>i===index?{...item,project:event.target.value}:item)})}/></Field><Button type="button" variant="ghost" aria-label={`Remove ad mapping ${index+1}`} onClick={()=>update({adMappings:draft.adMappings.filter((_,i)=>i!==index)})}><Trash2 size={15}/></Button></div>)}<Button type="button" disabled={draft.adMappings.length>=25} onClick={()=>update({adMappings:[...draft.adMappings,{match:'',project:''}]})}><Plus size={15}/>Add ad mapping</Button></div>
@@ -269,7 +289,7 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
         <WhatsAppDestinationPicker label="Executive follow-up notification recipient" inputLabel="Executive follow-up notification WhatsApp number" value={draft.executiveNotificationPhone||''} onChange={value=>update({executiveNotificationPhone:value||null})} contacts={contacts.contacts} excluded={draft.recipients.map(recipient=>recipient.phone)} loading={contacts.loading} disabled={busy} onRefresh={()=>void contacts.refresh()}/>
         <WhatsAppDestinationPicker label="Your follow-up notification recipient" inputLabel="Your follow-up notification WhatsApp number" value={draft.notificationPhone||''} onChange={value=>update({notificationPhone:value||null})} contacts={contacts.contacts} excluded={draft.recipients.map(recipient=>recipient.phone)} loading={contacts.loading} disabled={busy} onRefresh={()=>void contacts.refresh()}/>
         <p className="wf-note">Both notifications are optional and follow a successful lead handoff. They use the same WhatsApp account as the greeting and questions.</p>
-        <div className="wf-review"><h3>Review your follow-up</h3><div className="wf-review-row"><span>Sending account</span><strong>{account?whatsappAccountLabel(account):'Not selected'}</strong></div><div className="wf-review-row"><span>New lead name</span><strong>WhatsApp contact name</strong></div><div className="wf-review-row"><span>Questions</span><strong>{draft.questions.length}, in order</strong></div><div className="wf-review-row"><span>Share with the team</span><strong>{draft.sendTiming==='IMMEDIATE'?'Immediately':'After all answers'}</strong></div><div className="wf-review-row"><span>Reminders</span><strong>{draft.maxReminders?`${draft.maxReminders} maximum · ${draft.reminderAfterMinutes} minutes`:'Off'}</strong></div></div>
+        <div className="wf-review"><h3>Review your follow-up</h3><div className="wf-review-row"><span>Sending account</span><strong>{account?whatsappAccountLabel(account):'Not selected'}</strong></div><div className="wf-review-row"><span>Test mode</span><strong>{draft.testMode?'On · any new direct message':'Off · Meta/Instagram ad enquiries'}</strong></div><div className="wf-review-row"><span>New lead name</span><strong>WhatsApp contact name</strong></div><div className="wf-review-row"><span>Questions</span><strong>{draft.questions.length}, in order</strong></div><div className="wf-review-row"><span>Share with the team</span><strong>{draft.sendTiming==='IMMEDIATE'?'Immediately':'After all answers'}</strong></div><div className="wf-review-row"><span>Reminders</span><strong>{draft.maxReminders?`${draft.maxReminders} maximum · ${draft.reminderAfterMinutes} minutes`:'Off'}</strong></div></div>
         <div className="wf-preview"><strong>Lead shared with your recipient</strong><pre>{`Hello, you got a new lead\nProject: ${draft.fallbackProject||'Ad project name'}\nName: WhatsApp contact name\nPhone: Lead’s WhatsApp number${draft.sendTiming==='AFTER_ANSWERS'?draft.questions.map((question,index)=>`\n\n${index+1}. ${question.text}\nLead’s answer`).join(''):''}`}</pre></div>
         {!rule&&<p className="wf-note">Saving creates a paused flow. Review it, then choose Activate follow-up to start replying to new ad enquiries.</p>}
       </>}

@@ -7,6 +7,7 @@ export type FollowupQuestion={id:string;text:string};
 export type FollowupRecipient={name:string;phone:string;leadCount:number};
 export type FollowupConfig={
   accountId:string;name:string;fallbackProject:string;greeting:string;completionMessage:string;
+  testMode?:boolean;
   questions:FollowupQuestion[];sendTiming:'IMMEDIATE'|'AFTER_ANSWERS';
   recipients:FollowupRecipient[];executiveNotificationPhone:string|null;notificationPhone:string|null;
   adMappings:Array<{match:string;project:string}>;reminderAfterMinutes:number;maxReminders:0|1|2;
