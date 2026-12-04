@@ -15,11 +15,13 @@ import { sheetPollSeconds } from './automation-policy';
 import { currentDeliveryMessages, deliveryGeneration, deliveryValues, queueDeliveryWriteback, sheetAlreadySent, sheetSaysSent, SUCCESSFUL_SEND_STATUSES } from './delivery';
 import { dispatchLeadSentNotification, queueLeadSentNotifications } from './lead-sent-notifications';
 import { dispatchTestLeadFlow } from './test-lead-flow';
+import { dispatchFollowupMessage } from './whatsapp-followup';
 import { assertSheetWork, cancelledSheetWork, lockSheetWork } from './sheet-work';
 import { cacheTemporarySource, hydrateTemporaryFeedback, invalidateTemporarySource, purgeCompletedLead, readTemporaryFeedback, sheetOutputHash, temporaryFeedbackLink, temporaryLeadStorage } from './temporary-leads';
 
 const sourceChecks = new Map<string, string>();
 let nextSendAt = 0;
+let followupSendStreak = 0;
 async function waitForSendInterval(sendDelay:number){
   if(!sendDelay)return;
   const delay=nextSendAt-Date.now();
@@ -494,6 +496,14 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
       await db.job.updateMany({where:ownership,data:{lockedAt:new Date()}});
       await beforeNotificationSend?.();
     },token);
+    else if(job.type==='WHATSAPP_FOLLOWUP')await dispatchFollowupMessage(job.entityId,job.organizationId,undefined,async()=>{
+      // A pause/cancellation or recovered job can revoke this claim while the
+      // send lane waits for its next turn. Fence both sides of that wait.
+      const refreshClaim=()=>db.job.updateMany({where:{...ownership,status:'PROCESSING'},data:{lockedAt:new Date()}});
+      if(!(await refreshClaim()).count)throw new AppError(409,'This follow-up job no longer owns the send.','WORK_CANCELLED');
+      await beforeNotificationSend?.();
+      if(!(await refreshClaim()).count)throw new AppError(409,'This follow-up job no longer owns the send.','WORK_CANCELLED');
+    },token);
     else if(job.type==='CONNECT'||job.type==='DISCONNECT'||job.type==='CONTACTS'){
       const sender=await db.sender.findUniqueOrThrow({where:{id:job.entityId}});
       const provider=whatsappProvider(sender);
@@ -552,11 +562,15 @@ export async function drainJobs(limit=50,sendDelay=0,organizationId?:string,shou
     // Ordering only by creation time can starve every newer connected sheet.
     const orderBy=[{runAt:'asc' as const},{createdAt:'asc' as const},{id:'asc' as const}];
     const controls=['CONNECT','DISCONNECT'].filter(type=>!types||types.includes(type));
+    // Interactive questions should not wait behind every imported sheet row.
+    // After three follow-up jobs, reserve the next available turn for SEND,
+    // including across small drainJobs calls, so active chats cannot starve it.
+    const priorityTypes=['NOTIFY','TEST_FLOW',...(followupSendStreak<3?['WHATSAPP_FOLLOWUP']:[])].filter(type=>!types||types.includes(type));
     // Read independent priorities together so selection costs one network wait.
     // A newly created SEND overtakes remaining ASSIGN work in the same batch.
     const candidates=await Promise.all([
       controls.length?db.job.findFirst({where:{...due,type:{in:controls}},orderBy}):null,
-      !types||types.some(type=>['NOTIFY','TEST_FLOW'].includes(type))?db.job.findFirst({where:{...due,type:{in:['NOTIFY','TEST_FLOW'].filter(type=>!types||types.includes(type))}},orderBy}):null,
+      priorityTypes.length?db.job.findFirst({where:{...due,type:{in:priorityTypes}},orderBy}):null,
       !types||types.includes('SEND')?db.job.findFirst({where:{...due,type:'SEND'},orderBy}):null,
       // Start new saves ahead of old failures. Keep one slot in five for due
       // retries so a continuous lead stream still repairs earlier updates.
@@ -569,7 +583,11 @@ export async function drainJobs(limit=50,sendDelay=0,organizationId?:string,shou
       await waitForSendInterval(sendDelay);
       if(!shouldContinue())break;
     }
-    if(await processJob(job.id,job,sendDelay?()=>waitForSendInterval(sendDelay):undefined))processed++;
+    if(await processJob(job.id,job,sendDelay?()=>waitForSendInterval(sendDelay):undefined)){
+      processed++;
+      if(job.type==='WHATSAPP_FOLLOWUP')followupSendStreak=Math.min(3,followupSendStreak+1);
+      else if(job.type==='SEND')followupSendStreak=0;
+    }
   }
   return processed;
 }

@@ -14,9 +14,10 @@ import { socketWhatsApp } from './whatsapp-mode';
 import { SocketWhatsAppProvider } from './whatsapp-socket';
 import { assertMessageSubmission } from './message-submission';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
+import { attachWebIncomingMessages, clearIncomingAdContext } from './whatsapp-incoming';
 
 export class UncertainDelivery extends Error {}
-export interface SendInput {to:string;body:string;template?:string|null;language?:string;parameters:string[];messageId?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'}
+export interface SendInput {to:string;body:string;template?:string|null;language?:string;parameters:string[];messageId?:string;followupClaimToken?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'|'WHATSAPP_FOLLOWUP'}
 export interface WhatsAppProvider {
   connect(options?:{interactive?:boolean;requireActive?:boolean}):Promise<void>;
   disconnect():Promise<void>;
@@ -91,7 +92,7 @@ async function webStorageWork<T>(id:string,work:()=>Promise<T>){
   webStorageWrites.set(id,writes);writes.add(pending);
   try{return await pending;}finally{writes.delete(pending);if(!writes.size&&webStorageWrites.get(id)===writes)webStorageWrites.delete(id);}
 }
-export function registerWebClient(id:string,client:WClient|null){if(client)clients.set(id,client);else clients.delete(id);}
+export function registerWebClient(id:string,client:WClient|null){if(client){if(clients.has(id)&&clients.get(id)!==client)clearIncomingAdContext(id);clients.set(id,client);attachWebIncomingMessages(id,client,()=>clients.get(id)===client);}else{clients.delete(id);clearIncomingAdContext(id);}}
 export async function waitForWebContactWrites(id:string){
   await Promise.allSettled([...(contactWrites.get(id)||[])]);
 }
@@ -133,20 +134,20 @@ export class WebWhatsAppProvider implements WhatsAppProvider {
     clients.set(this.sender.id,client);
     const update=(data:Record<string,unknown>)=>session.stopped||clients.get(this.sender.id)!==client?Promise.resolve():db.sender.updateMany({where:{id:this.sender.id,status:{notIn:['DISCONNECTING','DISCONNECTED']}},data}).then(()=>{}).catch(()=>{});
     client.on('qr',async qr=>{await update({status:'WAITING_QR',qrCode:await QRCode.toDataURL(qr),lastError:null});});
-    client.on('ready',async()=>{await update({status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null});if(session.stopped)return;await this.reconcileMessages().catch(()=>{});if(!session.stopped)await this.refreshContacts().catch(()=>{});});
-    client.on('auth_failure',async()=>{await update({status:'AUTH_REQUIRED',qrCode:null,lastError:'Authentication failed. Reconnect and scan a new QR code.'});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);});
-    client.on('disconnected',async()=>{await update({status:'DISCONNECTED',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);});
+    client.on('ready',async()=>{await update({status:'CONNECTED',qrCode:null,phone:client.info?.wid?.user?`+${client.info.wid.user}`:null,lastConnectedAt:new Date(),lastError:null});if(session.stopped)return;registerWebClient(this.sender.id,client);await this.reconcileMessages().catch(()=>{});if(!session.stopped)await this.refreshContacts().catch(()=>{});});
+    client.on('auth_failure',async()=>{await update({status:'AUTH_REQUIRED',qrCode:null,lastError:'Authentication failed. Reconnect and scan a new QR code.'});session.stopped=true;if(clients.get(this.sender.id)===client){clients.delete(this.sender.id);clearIncomingAdContext(this.sender.id);}});
+    client.on('disconnected',async()=>{await update({status:'DISCONNECTED',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client){clients.delete(this.sender.id);clearIncomingAdContext(this.sender.id);}});
     // Unofficial acknowledgments are intentionally not translated into confirmed delivery/read events.
     client.on('message_ack',()=>{});
     const started=await db.sender.updateMany({where:{id:this.sender.id,status:requireActive?{in:['CONNECTED','CONNECTING','WAITING_QR','WAITING_LOGIN','ERROR']}:{not:'DISCONNECTING'}},data:{status:'CONNECTING',qrCode:null}});
     if(!started.count||session.stopped){session.stopped=true;await client.destroy();return;}
     session.opening=client.initialize();
-    void session.opening.catch(async()=>{if(session.stopped)return;await update({status:'ERROR',lastError:'Could not connect to WhatsApp. Please try again.',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client)clients.delete(this.sender.id);await client.destroy().catch(()=>{});});
+    void session.opening.catch(async()=>{if(session.stopped)return;await update({status:'ERROR',lastError:'Could not connect to WhatsApp. Please try again.',qrCode:null});session.stopped=true;if(clients.get(this.sender.id)===client){clients.delete(this.sender.id);clearIncomingAdContext(this.sender.id);}await client.destroy().catch(()=>{});});
   }
   async disconnect(){
     const pending=webLogouts.get(this.sender.id);if(pending)return pending;
     const session=webSessions.get(this.sender.id);if(session)session.stopped=true;
-    const client=clients.get(this.sender.id)||session?.client;clients.delete(this.sender.id);client?.removeAllListeners();
+    const client=clients.get(this.sender.id)||session?.client;clients.delete(this.sender.id);clearIncomingAdContext(this.sender.id);client?.removeAllListeners();
     const work=(async()=>{
       if(client){
         // The unlink network request is best effort. Local profile removal is

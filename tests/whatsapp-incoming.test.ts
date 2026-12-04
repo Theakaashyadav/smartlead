@@ -1,0 +1,234 @@
+import {EventEmitter} from 'node:events';
+import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
+
+const received=vi.hoisted(()=>({capture:vi.fn(),make:vi.fn(),instances:[] as any[]}));
+vi.mock('@/lib/whatsapp-followup',()=>({receiveFollowupMessage:received.capture}));
+vi.mock('baileys',async original=>({...await original<typeof import('baileys')>(),default:received.make,fetchLatestWaWebVersion:vi.fn(async()=>({version:[2,3000,1056942037],isLatest:true}))}));
+
+import {incomingPhoneFromJid,normalizeSocketIncomingMessage,normalizeWebIncomingMessage,attachWebIncomingMessages,captureSocketAutomatedAdContext,captureWebAutomatedAdContext,clearIncomingAdContext,persistIncomingMessage} from '@/lib/whatsapp-incoming';
+import {SocketWhatsAppProvider,closeSocketWhatsApp} from '@/lib/whatsapp-socket';
+import {db} from '@/lib/db';
+
+const now=()=>Math.floor(Date.now()/1000);
+const socketMessage=(overrides:Record<string,unknown>={})=>({key:{id:'incoming-one',remoteJid:'919876543211@s.whatsapp.net',fromMe:false},messageTimestamp:now(),pushName:'Yash Patne',message:{conversation:'Hello! Can I get more info on this?'},...overrides});
+const webMessage=(overrides:Record<string,unknown>={})=>({id:{id:'incoming-one',_serialized:'false_919876543211@c.us_incoming-one',fromMe:false},from:'919876543211@c.us',timestamp:now(),type:'chat',body:'Hello',rawData:{isNewMsg:true,notifyName:'Yash Patne'},...overrides});
+const automatedAd=(phone='919876543211@s.whatsapp.net',extra:Record<string,unknown>={})=>socketMessage({key:{id:'meta-greeting',remoteJid:phone,fromMe:true},pushName:'The business name',message:{extendedTextMessage:{text:'Welcome! Please fill out the form below.',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'ad-home-1',title:'Meadows Apartments',containsAutoReply:true,...extra}}}}});
+
+beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);});
+afterEach(async()=>{await closeSocketWhatsApp();clearIncomingAdContext();vi.useRealTimers();vi.unstubAllEnvs();vi.restoreAllMocks();});
+afterAll(()=>db.$disconnect());
+
+describe('live incoming WhatsApp normalization',()=>{
+  it('extracts a click-to-WhatsApp inquiry with the contact name, ad context and synchronous arrival time',async()=>{
+    const receivedAt=Date.now()-20;
+    const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'More details, please',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'123456',title:'Noida Residences',body:'Book your visit',sourceUrl:'https://www.instagram.com/p/advertisement/'}}}}}),{receivedAt,contactName:()=> 'Saved customer'});
+    expect(event).toMatchObject({accountId:'sales',messageId:'incoming-one',from:'+919876543211',name:'Saved customer',body:'More details, please',hasMedia:false,receivedAt,ad:{id:'123456',title:'Noida Residences',body:'Book your visit',sourceUrl:'https://www.instagram.com/p/advertisement/'}});
+    expect(event?.timestamp).toBe(now()*1000);
+  });
+
+  it('does not mistake an ordinary rich URL preview for a Meta ad',async()=>{
+    const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Have you seen this?',contextInfo:{externalAdReply:{title:'A normal website',body:'Website preview',sourceUrl:'https://example.com/article'}}}}}));
+    expect(event?.body).toBe('Have you seen this?');expect(event?.ad).toBeUndefined();
+  });
+
+  it('recognizes explicit CTWA attribution even when the creative title is unavailable',async()=>{
+    const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Interested',contextInfo:{ctwaPayload:new Uint8Array([1,2]),externalAdReply:{sourceUrl:'https://www.facebook.com/ads/'}}}}}));
+    expect(event?.ad).toEqual({sourceUrl:'https://www.facebook.com/ads/'});
+  });
+
+  it('can recover the original ad metadata from the quoted automated greeting without using the quoted text as an answer',async()=>{
+    const event=await normalizeSocketIncomingMessage('sales',socketMessage({message:{extendedTextMessage:{text:'Interested in a viewing',contextInfo:{quotedMessage:{extendedTextMessage:{text:'Welcome! Please fill out the form.',contextInfo:{externalAdReply:{showAdAttribution:true,title:'Studio Apartments'}}}}}}}}));
+    expect(event?.body).toBe('Interested in a viewing');expect(event?.ad).toEqual({title:'Studio Apartments'});
+  });
+
+  it('resolves an opaque LID only through an actual phone mapping or alternate PN JID',async()=>{
+    const key={id:'lid-inquiry',remoteJid:'1234567890@lid',fromMe:false};
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({key}))).toBeNull();
+    const resolvePhone=vi.fn(async()=> '919876543212@s.whatsapp.net');
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({key}),{resolvePhone})).toMatchObject({from:'+919876543212'});
+    expect(resolvePhone).toHaveBeenCalledWith('1234567890@lid');
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({key:{...key,remoteJidAlt:'919876543213@s.whatsapp.net'}}))).toMatchObject({from:'+919876543213'});
+    expect(incomingPhoneFromJid('1234567890@lid')).toBeNull();
+  });
+
+  it.each([
+    {key:{id:'own',remoteJid:'919876543211@s.whatsapp.net',fromMe:true}},
+    {key:{id:'group',remoteJid:'120363111111111111@g.us',participant:'919876543211@s.whatsapp.net'}},
+    {key:{id:'status',remoteJid:'status@broadcast'}},
+    {key:{id:'channel',remoteJid:'123456@newsletter'}},
+    {broadcast:true},
+    {message:{reactionMessage:{text:'👍'}}},
+    {message:{protocolMessage:{editedMessage:{conversation:'Changed answer'}}}},
+    {message:{editedMessage:{message:{conversation:'Changed answer'}}}},
+    {messageTimestamp:null},
+    {messageTimestamp:Math.floor(Date.now()/1000)+3600},
+  ])('ignores an outgoing, non-direct, protocol, edited, or undated event %#',async overrides=>{
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage(overrides))).toBeNull();
+  });
+
+  it('unwraps ephemeral messages and distinguishes media-only replies from protocol events',async()=>{
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({message:{ephemeralMessage:{message:{extendedTextMessage:{text:'Two bedrooms'}}}}}))).toMatchObject({body:'Two bedrooms',hasMedia:false});
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({message:{audioMessage:{ptt:true}}}))).toMatchObject({body:'',hasMedia:true});
+    expect(await normalizeSocketIncomingMessage('sales',socketMessage({message:{listResponseMessage:{title:'Within a month',singleSelectReply:{selectedRowId:'soon'}}}}))).toMatchObject({body:'Within a month'});
+  });
+
+  it('reads browser contact names without losing the SDK method receiver and keeps canonical stanza IDs',async()=>{
+    const message=webMessage({marker:'correct receiver',getContact:async function(this:{marker:string}){expect(this.marker).toBe('correct receiver');return {name:'Saved customer',pushname:'Yash'};},rawData:{isNewMsg:true,ctwaContext:{sourceId:'ad-12',title:'Branch Homes',description:'Instagram campaign',sourceUrl:'https://www.instagram.com/p/campaign/'}}});
+    expect(await normalizeWebIncomingMessage('branch',message,{receivedAt:1234})).toMatchObject({accountId:'branch',messageId:'incoming-one',name:'Saved customer',from:'+919876543211',receivedAt:1234,ad:{id:'ad-12',title:'Branch Homes',body:'Instagram campaign'}});
+  });
+
+  it('accepts the SDK serialized message-key variants without changing the durable stanza identity',async()=>{
+    for(const property of ['_serialized','$1']){
+      const value=webMessage({id:{[property]:'false_919876543211@c.us_original-stanza'}});
+      expect(await normalizeWebIncomingMessage('branch',value)).toMatchObject({messageId:'original-stanza'});
+    }
+  });
+
+  it('does not convert a browser LID into a phone number or accept a historical/own event',async()=>{
+    const value=webMessage({from:'1234567890@lid'});
+    expect(await normalizeWebIncomingMessage('branch',value)).toBeNull();
+    expect(await normalizeWebIncomingMessage('branch',value,{resolvePhone:async()=> '919876543213@c.us'})).toMatchObject({from:'+919876543213'});
+    expect(await normalizeWebIncomingMessage('branch',webMessage({rawData:{isNewMsg:false}}))).toBeNull();
+    expect(await normalizeWebIncomingMessage('branch',webMessage({fromMe:true}))).toBeNull();
+  });
+
+  it('does not let a stalled browser contact lookup hold incoming lead capture indefinitely',async()=>{
+    vi.useFakeTimers();
+    const pending=normalizeWebIncomingMessage('branch',webMessage({getContact:()=>new Promise(()=>{})}));
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(await pending).toMatchObject({from:'+919876543211',name:'Yash Patne',body:'Hello'});
+  });
+
+  it('does not retain unsafe creative links or treat regular browser previews as ads',async()=>{
+    const normal=await normalizeWebIncomingMessage('branch',webMessage({rawData:{linkPreview:{title:'A website',url:'https://example.com'}}}));
+    expect(normal?.ad).toBeUndefined();
+    const unsafe=await normalizeWebIncomingMessage('branch',webMessage({rawData:{ctwaContext:{sourceId:'ad',title:'Homes',sourceUrl:'javascript:alert(1)'}}}));
+    expect(unsafe?.ad).toEqual({id:'ad',title:'Homes'});
+  });
+
+  it('associates only metadata from the business automated Meta greeting with the following customer inquiry',async()=>{
+    const greeting=automatedAd();
+    expect(await normalizeSocketIncomingMessage('sales',greeting)).toBeNull();
+    expect(await captureSocketAutomatedAdContext('sales',greeting)).toBe(true);
+    const message=socketMessage();
+    const event=await normalizeSocketIncomingMessage('sales',message,{receivedAt:12345});
+    expect(event).toMatchObject({accountId:'sales',messageId:'incoming-one',from:'+919876543211',name:'Yash Patne',body:message.message.conversation,timestamp:message.messageTimestamp*1000,receivedAt:12345,ad:{id:'ad-home-1',title:'Meadows Apartments'}});
+    expect(received.capture).not.toHaveBeenCalled();
+  });
+
+  it('does not use an ordinary outgoing manual preview or manually shared ad as an automated referral',async()=>{
+    const ordinary=socketMessage({key:{id:'manual',remoteJid:'919876543211@s.whatsapp.net',fromMe:true},message:{extendedTextMessage:{text:'Take a look',contextInfo:{externalAdReply:{title:'A website',sourceUrl:'https://example.com',containsAutoReply:true}}}}});
+    expect(await captureSocketAutomatedAdContext('sales',ordinary)).toBe(false);
+    expect(await captureSocketAutomatedAdContext('sales',automatedAd(undefined,{containsAutoReply:false}))).toBe(false);
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+  });
+
+  it('keeps automated creative metadata isolated by account and phone, expires it after fifteen minutes, and clears logout state',async()=>{
+    const at=Date.now();const clock=vi.spyOn(Date,'now').mockReturnValue(at);
+    await captureSocketAutomatedAdContext('sales',automatedAd());
+    expect((await normalizeSocketIncomingMessage('branch',socketMessage()))?.ad).toBeUndefined();
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage({key:{id:'other',remoteJid:'919876543212@s.whatsapp.net'}})))?.ad).toBeUndefined();
+    await captureSocketAutomatedAdContext('branch',automatedAd());
+    clearIncomingAdContext('sales');
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+    expect((await normalizeSocketIncomingMessage('branch',socketMessage()))?.ad).toMatchObject({id:'ad-home-1'});
+    clock.mockReturnValue(at+15*60000+1);
+    expect((await normalizeSocketIncomingMessage('branch',socketMessage()))?.ad).toBeUndefined();
+    expect(await captureSocketAutomatedAdContext('sales',automatedAd(undefined,{automatedGreetingMessageShown:true}))).toBe(true);
+    const stale=automatedAd();stale.messageTimestamp=now()-16*60;
+    expect(await captureSocketAutomatedAdContext('sales',stale)).toBe(false);
+  });
+
+  it('does not refresh the original ad expiry when a later plain answer inherits its metadata',async()=>{
+    const at=Date.now();const clock=vi.spyOn(Date,'now').mockReturnValue(at);
+    await captureSocketAutomatedAdContext('sales',automatedAd());
+    clock.mockReturnValue(at+14*60000);
+    const answer=await normalizeSocketIncomingMessage('sales',socketMessage());
+    expect(answer?.ad).toMatchObject({id:'ad-home-1'});
+    await persistIncomingMessage(answer!,()=>true);
+    clock.mockReturnValue(at+15*60000+1);
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+  });
+
+  it('reuses a directly attributed incoming ad for the same contact without extending its expiry on plain answers',async()=>{
+    const at=Date.now();const clock=vi.spyOn(Date,'now').mockReturnValue(at);
+    const first=socketMessage({message:{extendedTextMessage:{text:'Interested',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'incoming-ad',title:'City Homes'}}}}});
+    expect((await normalizeSocketIncomingMessage('sales',first))?.ad).toMatchObject({id:'incoming-ad'});
+    clock.mockReturnValue(at+14*60000);
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toMatchObject({id:'incoming-ad'});
+    expect((await normalizeSocketIncomingMessage('branch',socketMessage()))?.ad).toBeUndefined();
+    clock.mockReturnValue(at+15*60000+1);
+    expect((await normalizeSocketIncomingMessage('sales',socketMessage()))?.ad).toBeUndefined();
+  });
+});
+
+describe('incoming transport handoff',()=>{
+  it('serializes browser arrivals independently, captures arrival before contact lookup, and fences logout',async()=>{
+    const client=new EventEmitter() as EventEmitter&{getContactLidAndPhone:()=>Promise<[]>};
+    client.getContactLidAndPhone=async()=>[];
+    let active=true,release!:()=>void;
+    const wait=new Promise<void>(resolve=>{release=resolve;});
+    const first=webMessage({getContact:async()=>{await wait;return {pushname:'First customer'};}});
+    attachWebIncomingMessages('browser-account',client as unknown as import('whatsapp-web.js').Client,()=>active);
+    attachWebIncomingMessages('browser-account',client as unknown as import('whatsapp-web.js').Client,()=>active);
+    const at=Date.now();const clock=vi.spyOn(Date,'now').mockReturnValue(at);
+    client.emit('message',first);client.emit('message',webMessage({id:{id:'second'}}));
+    await Promise.resolve();clock.mockReturnValue(at+5000);release();
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(2),{timeout:3000});
+    expect(received.capture.mock.calls.map(([event])=>event.receivedAt)).toEqual([at,at]);
+    expect(received.capture.mock.calls.map(([event])=>event.messageId)).toEqual(['incoming-one','second']);
+    active=false;client.emit('message',webMessage({id:{id:'after-logout'}}));
+    await new Promise(resolve=>setTimeout(resolve,10));expect(received.capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a transient durable-capture failure using the same message identity before moving to the next browser arrival',async()=>{
+    const client=new EventEmitter() as EventEmitter&{getContactLidAndPhone:()=>Promise<[]>};client.getContactLidAndPhone=async()=>[];
+    received.capture.mockRejectedValueOnce(new Error('Storage response interrupted'));
+    attachWebIncomingMessages('browser-retry',client as unknown as import('whatsapp-web.js').Client,()=>true);
+    client.emit('message',webMessage());client.emit('message',webMessage({id:{id:'next-customer'}}));
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(3),{timeout:3000});
+    expect(received.capture.mock.calls.map(([event])=>event.messageId)).toEqual(['incoming-one','incoming-one','next-customer']);
+  });
+
+  it('briefly pairs a new browser inquiry with a later explicit automated greeting without ever capturing the own greeting as a reply',async()=>{
+    const client=new EventEmitter() as EventEmitter&{getContactLidAndPhone:()=>Promise<[]>};client.getContactLidAndPhone=async()=>[];
+    attachWebIncomingMessages('browser-ad',client as unknown as import('whatsapp-web.js').Client,()=>true);
+    const inquiry=webMessage();const at=Date.now();const clock=vi.spyOn(Date,'now').mockReturnValue(at);
+    client.emit('message',inquiry);
+    await new Promise(resolve=>setTimeout(resolve,30));
+    clock.mockReturnValue(at+1000);
+    const greeting=webMessage({fromMe:true,from:'919876543210@c.us',to:'919876543211@c.us',id:{id:'own-meta-greeting',fromMe:true},body:'Welcome!',rawData:{isNewMsg:true,ctwaContext:{sourceId:'browser-ad-1',title:'City Residences',automatedGreetingMessageShown:true}}});
+    client.emit('message_create',greeting);
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(1));
+    expect(received.capture.mock.calls[0][0]).toMatchObject({messageId:'incoming-one',name:'Yash Patne',body:'Hello',ad:{id:'browser-ad-1',title:'City Residences'}});
+    expect(received.capture.mock.calls[0][0].receivedAt).toBe(at);
+    expect(await captureWebAutomatedAdContext('other-account',webMessage({fromMe:true,to:'919876543211@c.us',rawData:{isNewMsg:false,ctwaContext:{containsAutoReply:true,sourceId:'old'}}}))).toBe(false);
+  });
+
+  it('captures live socket batches while ignoring append/history and keeps receipt processing separate',async()=>{
+    vi.stubEnv('WHATSAPP_LOGIN_MODE','socket');received.instances.length=0;
+    received.make.mockReset().mockImplementation(()=>{
+      const socket={ev:new EventEmitter(),user:{id:'919876543210@s.whatsapp.net'},end:vi.fn(),logout:vi.fn(async()=>{}),signalRepository:{lidMapping:{getPNForLID:vi.fn(async()=> '919876543212@s.whatsapp.net')}}};
+      received.instances.push(socket);return socket;
+    });
+    await db.organization.upsert({where:{id:'legacy'},create:{id:'legacy',name:'Inbound transport'},update:{}});
+    const sender=await db.sender.create({data:{organizationId:'legacy',name:'Incoming account',provider:'WEB'}});
+    const provider=new SocketWhatsAppProvider(sender);await provider.connect();const socket=received.instances[0];
+    socket.ev.emit('messages.upsert',{type:'append',messages:[socketMessage({key:{id:'history',remoteJid:'919876543211@s.whatsapp.net'}})]});
+    socket.ev.emit('messages.upsert',{type:'notify',messages:[socketMessage(),socketMessage({key:{id:'two',remoteJid:'919876543212@s.whatsapp.net'}}),socketMessage({key:{id:'own',remoteJid:'919876543211@s.whatsapp.net',fromMe:true}})]});
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(2),{timeout:3000});
+    expect(received.capture.mock.calls.map(([event])=>event.messageId)).toEqual(['incoming-one','two']);
+    expect(received.capture.mock.calls[0][0].receivedAt).toBe(received.capture.mock.calls[1][0].receivedAt);
+    socket.ev.emit('messages.upsert',{type:'notify',messages:[socketMessage({key:{id:'customer-before-greeting',remoteJid:'919876543213@s.whatsapp.net'}}),automatedAd('919876543213@s.whatsapp.net')]});
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(3));
+    expect(received.capture.mock.calls[2][0]).toMatchObject({messageId:'customer-before-greeting',from:'+919876543213',name:'Yash Patne',ad:{id:'ad-home-1',title:'Meadows Apartments'}});
+    socket.ev.emit('messages.upsert',{type:'append',messages:[automatedAd('919876543214@s.whatsapp.net')]});
+    socket.ev.emit('messages.upsert',{type:'notify',messages:[socketMessage({key:{id:'no-history-reuse',remoteJid:'919876543214@s.whatsapp.net'}})]});
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledTimes(4),{timeout:2000});
+    expect(received.capture.mock.calls[3][0].ad).toBeUndefined();
+    const stale=socket.ev;
+    await provider.disconnect();stale.emit('messages.upsert',{type:'notify',messages:[socketMessage({key:{id:'stale',remoteJid:'919876543211@s.whatsapp.net'}})]});
+    await new Promise(resolve=>setTimeout(resolve,10));expect(received.capture).toHaveBeenCalledTimes(4);
+    await db.sender.delete({where:{id:sender.id}});
+  });
+});

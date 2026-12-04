@@ -14,6 +14,6 @@ export default async function Page({params}:{params:Promise<{path?:string[]}>}){
   if(!user)redirect('/login');
   if(path[0]==='google-complete'&&path.length===1)return <GoogleAuthorizationComplete/>;
   if(!path.length)redirect('/dashboard');
-  if(!['dashboard','sheets','whatsapp'].includes(path[0])||path.length>1)redirect('/dashboard');
+  if(!['dashboard','sheets','whatsapp','whatsapp-followups'].includes(path[0])||path.length>1)redirect('/dashboard');
   return <SimpleApp/>;
 }

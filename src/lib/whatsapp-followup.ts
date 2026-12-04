@@ -1,0 +1,390 @@
+import {z} from 'zod';
+import {Prisma,type WhatsAppFollowupRule,type WhatsAppFollowupConversation,type WhatsAppFollowupMessage,type User} from '@/generated/mongo';
+import {db,databaseTransaction} from './db';
+import {AppError,audit,decrypt,encrypt,hash,opaqueToken} from './security';
+import {phoneSchema,requiredWhatsappDestinationSchema,whatsappDestinationSchema} from './validation';
+import {requireWhatsAppWorker} from './worker-status';
+import {wakeWhatsAppWorker} from './whatsapp-worker-wake';
+import {UncertainDelivery,whatsappProvider,type WhatsAppProvider} from './whatsapp';
+import {ensureWhatsAppFollowupStorage} from './whatsapp-followup-storage';
+import {FOLLOWUP_OPT_OUT_WORDS,type FollowupConfig,type FollowupRule,type FollowupConversation,type FollowupConversationDetail,type FollowupState,type FollowupAnswer,type IncomingWhatsAppMessage} from './whatsapp-followup-shared';
+export {ensureWhatsAppFollowupStorage} from './whatsapp-followup-storage';
+
+type Tx=Prisma.TransactionClient;
+type Snapshot=FollowupConfig&{revision:string;ruleName:string};
+type Conversation=WhatsAppFollowupConversation;
+type Outgoing=WhatsAppFollowupMessage;
+const json=(value:unknown)=>JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+const customerKinds=new Set(['GREETING','QUESTION','REMINDER','CLARIFICATION','THANKS']);
+const forwardKinds=new Set(['LEAD','LEAD_PART']);
+const stopped=new Set(['PAUSED','OPTED_OUT']);
+const windowMs=24*60*60000;
+const questionSchema=z.object({id:z.string().trim().min(1).max(100),text:z.string().trim().min(1).max(500)});
+const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000)});
+const configSchema=z.object({
+  accountId:z.string().trim().min(1).max(200),name:z.string().trim().min(1).max(100),fallbackProject:z.string().trim().min(1).max(120),
+  greeting:z.string().trim().min(1).max(2000),completionMessage:z.string().trim().max(2000).default(''),
+  questions:z.array(questionSchema).min(1).max(20),sendTiming:z.enum(['IMMEDIATE','AFTER_ANSWERS']),
+  recipients:z.array(recipientSchema).min(1).max(100),executiveNotificationPhone:whatsappDestinationSchema.transform(value=>value||null),notificationPhone:whatsappDestinationSchema.transform(value=>value||null),
+  adMappings:z.array(z.object({match:z.string().trim().min(1).max(500),project:z.string().trim().min(1).max(120)})).max(25).default([]),
+  reminderAfterMinutes:z.number().int().min(5).max(720).default(30),maxReminders:z.union([z.literal(0),z.literal(1),z.literal(2)]).default(0),
+}).superRefine((value,ctx)=>{
+  if(new Set(value.questions.map(q=>q.id)).size!==value.questions.length)ctx.addIssue({code:'custom',path:['questions'],message:'Use a different ID for each question.'});
+  if(new Set(value.recipients.map(r=>r.phone)).size!==value.recipients.length)ctx.addIssue({code:'custom',path:['recipients'],message:'Select each recipient only once.'});
+  for(const key of ['executiveNotificationPhone','notificationPhone'] as const)if(value[key]&&value.recipients.some(r=>r.phone===value[key]))ctx.addIssue({code:'custom',path:[key],message:'Choose notifications separately from lead recipients.'});
+});
+
+async function transact<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
+  for(let attempt=0;attempt<5;attempt++)try{return await databaseTransaction(work);}catch(error){
+    if(!['P2034','P1008','P2028','P2002'].includes((error as {code?:string}).code||'')||attempt===4)throw error;
+    await new Promise(resolve=>setTimeout(resolve,30*(attempt+1)));
+  }
+  throw new Error('Follow-up transaction retry exhausted');
+}
+const snapshot=(value:Prisma.JsonValue)=>value as unknown as Snapshot;
+const answers=(conversation:Conversation)=>(conversation.answers||[]) as unknown as FollowupAnswer[];
+const cleanName=(name:string|null|undefined,phone:string)=>(name||'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150)||phone;
+function render(text:string,conversation:Pick<Conversation,'name'|'project'|'phone'>){return text.replaceAll('{name}',conversation.name===conversation.phone?'there':conversation.name).replaceAll('{project}',conversation.project).replaceAll('{phone}',conversation.phone);}
+function projectFor(config:FollowupConfig,ad:IncomingWhatsAppMessage['ad']){
+  const values=[ad?.id,ad?.sourceUrl,ad?.title,ad?.body].filter(Boolean).map(value=>value!.toLowerCase());
+  const mapped=config.adMappings.find(mapping=>values.some(value=>value.includes(mapping.match.toLowerCase())));
+  if(mapped)return mapped.project;
+  const title=ad?.title?.trim();
+  if(title&&!/^(?:instagram|facebook|meta)(?:\s+ad)?$|^advertisement$|^welcome\b|^thank(?:s|\s+you)\b/i.test(title))return title.slice(0,120);
+  const explicit=ad?.body?.match(/(?:^|\n)\s*project\s*[:–-]\s*([^\n]{1,120})/i)?.[1]?.trim();
+  return explicit||config.fallbackProject;
+}
+const messageId=(conversationId:string,stage:string)=>hash(`whatsapp-followup:${conversationId}:${stage}`);
+async function kick(tx:Tx,message:Outgoing){
+  if(message.status!=='QUEUED')return;
+  if(message.dependsOnId&&(await tx.whatsAppFollowupMessage.findUnique({where:{id:message.dependsOnId},select:{status:true}}))?.status!=='SUBMITTED')return;
+  const key=`whatsapp-followup:${message.id}`;
+  const job=await tx.job.findUnique({where:{key}});
+  if(!job)await tx.job.create({data:{key,type:'WHATSAPP_FOLLOWUP',entityId:message.id,organizationId:message.organizationId}});
+  else if(job.status!=='PROCESSING')await tx.job.update({where:{id:job.id},data:{status:'PENDING',runAt:new Date(),error:null,lockedAt:null,lockToken:null,attempts:0}});
+}
+async function queue(tx:Tx,conversation:Conversation,stage:string,kind:string,body:string,recipient=conversation.phone,questionIndex:number|null=null,dependsOnId:string|null=null){
+  const id=messageId(conversation.id,stage);
+  const message=await tx.whatsAppFollowupMessage.upsert({where:{id},create:{id,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:conversation.senderId,kind,questionIndex,recipient,encryptedBody:encrypt(body),dependsOnId},update:{}});
+  await kick(tx,message);return message;
+}
+async function cancelQueued(tx:Tx,conversationId:string,onlyCustomer=false,questionIndex?:number){
+  const where={conversationId,status:'QUEUED',...(onlyCustomer?{kind:{in:[...customerKinds]}}:{}),...(questionIndex===undefined?{}:{questionIndex})};
+  const messages=await tx.whatsAppFollowupMessage.findMany({where,select:{id:true}});
+  await tx.whatsAppFollowupMessage.updateMany({where,data:{status:'CANCELLED',error:null}});
+  if(messages.length)await tx.job.updateMany({where:{type:'WHATSAPP_FOLLOWUP',entityId:{in:messages.map(m=>m.id)},status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',error:null,lockedAt:null,lockToken:null}});
+}
+function leadBody(conversation:Conversation,config:Snapshot){
+  const base=`Hello, you got a new lead\nProject – *${conversation.project}*\nName: *${conversation.name}*\nPhone: *${conversation.phone}*`;
+  return config.sendTiming==='IMMEDIATE'?base:`${base}\n\n${answers(conversation).map(answer=>`${answer.question}\n${answer.answer}`).join('\n\n')}`;
+}
+async function queueForward(tx:Tx,conversation:Conversation){
+  if(conversation.forwardStatus!=='NOT_READY')return;
+  const config=snapshot(conversation.config);
+  // A revision has its own rotation; editing a flow never redirects an older lead.
+  const key=`whatsapp-followup-cursor:${conversation.ruleId}:${config.revision}`;
+  const saved=await tx.setting.findUnique({where:{key}});
+  const cursor=Number((saved?.value as {cursor?:number}|null)?.cursor||0);
+  const total=config.recipients.reduce((sum,r)=>sum+r.leadCount,0);
+  let position=cursor%total;
+  const recipient=config.recipients.find(person=>{if(position<person.leadCount)return true;position-=person.leadCount;return false;})!;
+  await tx.setting.upsert({where:{key},create:{key,value:{cursor:(cursor+1)%total}},update:{value:{cursor:(cursor+1)%total}}});
+  await tx.whatsAppFollowupRule.update({where:{id:conversation.ruleId},data:{cursor:{increment:1},version:{increment:1}}});
+  const updated=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{recipient:json(recipient),forwardStatus:'QUEUED'}});
+  const text=Array.from(leadBody(updated,config)),parts:string[]=[];
+  for(let offset=0;offset<text.length;offset+=3500)parts.push(text.slice(offset,offset+3500).join(''));
+  let previous:string|null=null;
+  for(const [index,part] of parts.entries()){
+    const lead=await queue(tx,updated,index===0?'lead':`lead-part:${index}`,index===0?'LEAD':'LEAD_PART',parts.length===1?part:`[Lead details ${index+1}/${parts.length}]\n${part}`,recipient.phone,null,previous);
+    previous=lead.id;
+  }
+  if(config.executiveNotificationPhone){const notification=await queue(tx,updated,'executive','EXECUTIVE',`New lead (${conversation.name}) shared to (${recipient.name}).`,config.executiveNotificationPhone,null,previous);previous=notification.id;}
+  if(config.notificationPhone)await queue(tx,updated,'owner','OWNER',`New lead (${conversation.name}, ${conversation.phone}) shared to (${recipient.name})${config.executiveNotificationPhone?' and executive also updated':''}.`,config.notificationPhone,null,previous);
+}
+async function consumeAnswer(tx:Tx,conversation:Conversation){
+  if(conversation.status!=='WAITING_ANSWER')return conversation;
+  const incoming=await tx.whatsAppFollowupIncoming.findFirst({where:{conversationId:conversation.id,questionIndex:conversation.questionIndex,processed:false},orderBy:[{receivedAt:'asc'},{id:'asc'}]});
+  if(!incoming)return conversation;
+  const text=decrypt(incoming.encryptedBody).trim();
+  if(!text){
+    await tx.whatsAppFollowupIncoming.update({where:{id:incoming.id},data:{processed:true}});
+    if(incoming.hasMedia)await queue(tx,conversation,`clarification:${conversation.questionIndex}`,'CLARIFICATION','Please reply in text so I can save your answer to this question.',conversation.phone,conversation.questionIndex);
+    return consumeAnswer(tx,conversation);
+  }
+  await tx.whatsAppFollowupIncoming.updateMany({where:{conversationId:conversation.id,questionIndex:conversation.questionIndex,processed:false},data:{processed:true}});
+  const config=snapshot(conversation.config),question=config.questions[conversation.questionIndex];
+  if(!question)return conversation;
+  const next=[...answers(conversation),{questionId:question.id,question:question.text,answer:text,answeredAt:incoming.timestamp.toISOString()}];
+  const index=conversation.questionIndex+1,complete=index>=config.questions.length;
+  await cancelQueued(tx,conversation.id,true,conversation.questionIndex);
+  const updated=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{answers:json(next),questionIndex:index,status:complete?'COMPLETED':'ASKING',questionSentAt:null,error:null,version:{increment:1},...(complete?{completedAt:new Date()}: {})}});
+  if(complete){
+    if(config.completionMessage)await queue(tx,updated,'thanks','THANKS',render(config.completionMessage,updated));
+    if(config.sendTiming==='AFTER_ANSWERS')await queueForward(tx,updated);
+  }else await queue(tx,updated,`question:${index}`,'QUESTION',render(config.questions[index].text,updated),updated.phone,index);
+  return updated;
+}
+
+export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
+  const from=phoneSchema.safeParse(event.from);
+  if(!from.success||!event.messageId||!Number.isFinite(event.timestamp)||event.timestamp>Date.now()+300000)return;
+  await ensureWhatsAppFollowupStorage();
+  const sender=await db.sender.findFirst({where:{id:event.accountId,provider:'WEB',status:{notIn:['DISCONNECTED','DISCONNECTING']}}});
+  if(!sender||sender.phone===from.data)return;
+  const incomingId=hash(`${sender.id}:${event.messageId}`);
+  const observed=new Date(Math.min(event.receivedAt||Date.now(),Date.now()));
+  const timestamp=new Date(event.timestamp);
+  await transact(async tx=>{
+    const rule=await tx.whatsAppFollowupRule.findUnique({where:{senderId:sender.id}});
+    if(!rule||rule.organizationId!==sender.organizationId||await tx.whatsAppFollowupIncoming.findUnique({where:{id:incomingId},select:{id:true}}))return;
+    // The rule row serializes simultaneous first inquiries from the same account.
+    await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
+    let conversation=await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data},orderBy:{startedAt:'desc'}});
+    const repeat=conversation?.status==='COMPLETED'&&event.ad&&event.timestamp-conversation.lastInboundAt.getTime()>=windowMs;
+    const creating=!conversation||!!repeat;
+    if(creating){
+      if(!rule.enabled||!event.ad||!rule.activatedAt||event.timestamp+999<rule.activatedAt.getTime())return;
+      if(await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data,status:'OPTED_OUT'},select:{id:true}}))return;
+      const config=snapshot(rule.config);
+      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:json(event.ad),config:json(config),answers:[],lastInboundAt:timestamp}});
+    }
+    if(!conversation)return;
+    await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
+    let eligible:number|null=null;
+    const waiting=conversation.status==='WAITING_ANSWER'||conversation.status==='PAUSED'&&conversation.resumeStatus==='WAITING_ANSWER';
+    if(!creating&&waiting&&(!conversation.questionSentAt||observed>=conversation.questionSentAt))eligible=conversation.questionIndex;
+    else if(!creating&&['ASKING','NEEDS_REVIEW'].includes(conversation.status)){
+      const sending=await tx.whatsAppFollowupMessage.findFirst({where:{conversationId:conversation.id,kind:'QUESTION',questionIndex:conversation.questionIndex,status:{in:['PROCESSING','UNCERTAIN']}}});
+      if(sending?.sendStartedAt&&observed>=sending.sendStartedAt)eligible=conversation.questionIndex;
+    }
+    await tx.whatsAppFollowupIncoming.create({data:{id:incomingId,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:sender.id,providerMessageId:event.messageId,encryptedBody:encrypt(event.body.slice(0,8000)),hasMedia:event.hasMedia,questionIndex:eligible,processed:creating||eligible===null,timestamp,receivedAt:observed}});
+    const latest=timestamp>conversation.lastInboundAt?timestamp:conversation.lastInboundAt;
+    conversation=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{lastInboundAt:latest,...(event.name?{name:cleanName(event.name,from.data)}:{})}});
+    if(FOLLOWUP_OPT_OUT_WORDS.includes(event.body.trim().toLowerCase().replace(/[.!?]+$/,'').trim())){
+      await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{status:'OPTED_OUT',resumeStatus:null,error:null}});await cancelQueued(tx,conversation.id);return;
+    }
+    if(creating){
+      const config=snapshot(conversation.config);
+      const greeting=await queue(tx,conversation,'greeting','GREETING',`${render(config.greeting,conversation)}\n\nReply STOP to stop automatic messages.`);
+      await queue(tx,conversation,'question:0','QUESTION',render(config.questions[0].text,conversation),conversation.phone,0,greeting.id);
+      if(config.sendTiming==='IMMEDIATE')await queueForward(tx,conversation);
+    }else if(rule.enabled&&!stopped.has(conversation.status)){
+      await consumeAnswer(tx,conversation);
+      for(const message of await tx.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(tx,message);
+    }
+  });
+  wakeWhatsAppWorker();
+}
+
+async function context(id:string,organizationId?:string){
+  const message=await db.whatsAppFollowupMessage.findFirst({where:{id,...(organizationId?{organizationId}: {})}});
+  if(!message)return null;
+  const [conversation,sender]=await Promise.all([db.whatsAppFollowupConversation.findFirst({where:{id:message.conversationId,organizationId:message.organizationId}}),db.sender.findFirst({where:{id:message.senderId,organizationId:message.organizationId,provider:'WEB'}})]);
+  if(!conversation||!sender)return null;
+  const rule=await db.whatsAppFollowupRule.findFirst({where:{id:conversation.ruleId,organizationId:conversation.organizationId,senderId:sender.id}});
+  return rule?{message,conversation,sender,rule}:null;
+}
+async function gates(state:NonNullable<Awaited<ReturnType<typeof context>>>){
+  const {message,conversation,rule,sender}=state;
+  if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
+  if(sender.status!=='CONNECTED')throw new AppError(409,'Reconnect this follow-up’s WhatsApp account.','DISCONNECTED');
+  if(customerKinds.has(message.kind)){
+    if(conversation.status==='NEEDS_REVIEW')throw new AppError(409,'Review the uncertain message before continuing.','PAUSED');
+    if(Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'Waiting for a new customer message before continuing this conversation.','PAUSED');
+    if(['QUESTION','REMINDER','CLARIFICATION'].includes(message.kind)&&message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
+    if(['REMINDER','CLARIFICATION'].includes(message.kind)&&conversation.status!=='WAITING_ANSWER')throw new AppError(409,'This reminder is no longer needed.','WORK_CANCELLED');
+  }
+  if(message.dependsOnId&&(await db.whatsAppFollowupMessage.findUnique({where:{id:message.dependsOnId},select:{status:true}}))?.status!=='SUBMITTED')throw new AppError(409,'Waiting for the preceding message to be confirmed.','PAUSED');
+}
+export async function assertFollowupSubmission(id:string,senderId:string,expectedClaimToken?:string){
+  const state=await context(id);
+  if(!state||state.message.senderId!==senderId||state.message.status!=='PROCESSING')throw new AppError(409,'This follow-up message was cancelled.','WORK_CANCELLED');
+  if(expectedClaimToken&&state.message.claimToken!==expectedClaimToken)throw new AppError(409,'The worker lost ownership of this follow-up message.','WORK_CANCELLED');
+  if(state.message.claimToken?.startsWith('job:')&&!await db.job.findFirst({where:{type:'WHATSAPP_FOLLOWUP',entityId:id,organizationId:state.message.organizationId,status:'PROCESSING',lockToken:state.message.claimToken.slice(4)},select:{id:true}}))throw new AppError(409,'The worker lost ownership of this follow-up message.','WORK_CANCELLED');
+  await gates(state);
+  await transact(async tx=>{
+    const conversation=await tx.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:state.conversation.id}});
+    const rule=await tx.whatsAppFollowupRule.findUniqueOrThrow({where:{id:state.rule.id}});
+    if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
+    if(customerKinds.has(state.message.kind)){
+      if(conversation.status==='NEEDS_REVIEW'||Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'This conversation is waiting for review or a new customer reply.','PAUSED');
+      if(['QUESTION','REMINDER','CLARIFICATION'].includes(state.message.kind)&&state.message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
+      if(['REMINDER','CLARIFICATION'].includes(state.message.kind)&&conversation.status!=='WAITING_ANSWER')throw new AppError(409,'This reminder is no longer needed.','WORK_CANCELLED');
+    }
+    if((await tx.sender.findFirst({where:{id:senderId,organizationId:state.message.organizationId,provider:'WEB'},select:{status:true}}))?.status!=='CONNECTED')throw new AppError(409,'Reconnect this follow-up’s WhatsApp account.','DISCONNECTED');
+    if(state.message.claimToken?.startsWith('job:')&&!(await tx.job.updateMany({where:{type:'WHATSAPP_FOLLOWUP',entityId:id,status:'PROCESSING',lockToken:state.message.claimToken.slice(4)},data:{lockedAt:new Date()}})).count)throw new AppError(409,'The worker lost ownership of this follow-up message.','WORK_CANCELLED');
+    await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
+    await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
+    const changed=await tx.whatsAppFollowupMessage.updateMany({where:{id,status:'PROCESSING',claimToken:state.message.claimToken},data:{sendStartedAt:state.message.sendStartedAt||new Date()}});
+    if(!changed.count)throw new AppError(409,'This follow-up no longer owns its send.','WORK_CANCELLED');
+  });
+}
+async function submitted(tx:Tx,message:Outgoing,providerMessageId:string|null,manual=false){
+  await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'SUBMITTED',providerMessageId,submittedAt:new Date(),claimToken:null,error:null,...(manual?{manualResolution:'SENT'}:{})}});
+  let conversation=await tx.whatsAppFollowupConversation.update({where:{id:message.conversationId},data:{lastOutboundAt:new Date(),version:{increment:1}}});
+  if(forwardKinds.has(message.kind)){
+    const remaining=await tx.whatsAppFollowupMessage.count({where:{conversationId:conversation.id,kind:{in:[...forwardKinds]},status:{not:'SUBMITTED'}}});
+    conversation=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{forwardStatus:remaining?'QUEUED':'SUBMITTED'}});
+  }
+  if(message.kind==='QUESTION'&&message.questionIndex===conversation.questionIndex&&conversation.status!=='OPTED_OUT'){
+    conversation=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{questionSentAt:message.sendStartedAt||message.submittedAt||new Date(),error:null,...(conversation.status==='PAUSED'?{resumeStatus:'WAITING_ANSWER'}:{status:'WAITING_ANSWER'})}});
+    const rule=await tx.whatsAppFollowupRule.findUnique({where:{id:conversation.ruleId}});
+    if(rule?.enabled&&conversation.status==='WAITING_ANSWER')await consumeAnswer(tx,conversation);
+  }
+  if(!stopped.has(conversation.status))for(const child of await tx.whatsAppFollowupMessage.findMany({where:{dependsOnId:message.id,status:'QUEUED'}}))await kick(tx,child);
+  const outstanding=await tx.whatsAppFollowupMessage.findFirst({where:{conversationId:conversation.id,status:{in:['UNCERTAIN','FAILED']}},select:{error:true}});
+  await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{error:outstanding?.error||null}});
+}
+async function uncertain(message:Outgoing,error:string,status:'UNCERTAIN'|'FAILED'='UNCERTAIN'){
+  await transact(async tx=>{
+    const changed=await tx.whatsAppFollowupMessage.updateMany({where:{id:message.id,status:'PROCESSING',claimToken:message.claimToken},data:{status,error,claimToken:null}});
+    if(!changed.count)return;
+    if(customerKinds.has(message.kind))await tx.whatsAppFollowupConversation.updateMany({where:{id:message.conversationId,status:{notIn:['PAUSED','OPTED_OUT']}},data:{status:'NEEDS_REVIEW',error}});
+    else if(forwardKinds.has(message.kind))await tx.whatsAppFollowupConversation.update({where:{id:message.conversationId},data:{forwardStatus:status==='UNCERTAIN'?'UNCERTAIN':'FAILED',error}});
+    else await tx.whatsAppFollowupConversation.update({where:{id:message.conversationId},data:{error}});
+  });
+}
+export async function dispatchFollowupMessage(id:string,organizationId:string,providerOverride?:WhatsAppProvider,beforeSend?:()=>Promise<void>,jobClaimToken?:string){
+  await ensureWhatsAppFollowupStorage();
+  let state=await context(id,organizationId);
+  if(!state||['SUBMITTED','CANCELLED','UNCERTAIN','FAILED'].includes(state.message.status))return;
+  if(state.message.status==='PROCESSING'){
+    if(state.message.processingAt&&Date.now()-state.message.processingAt.getTime()>=5*60000)await uncertain(state.message,'The worker stopped during submission. Check WhatsApp before confirming or retrying.');
+    return;
+  }
+  try{await gates(state);}catch(error){if(error instanceof AppError&&error.code==='WORK_CANCELLED'){await db.whatsAppFollowupMessage.updateMany({where:{id,status:'QUEUED'},data:{status:'CANCELLED'}});return;}throw error;}
+  await beforeSend?.();
+  state=await context(id,organizationId);
+  if(!state||state.message.status!=='QUEUED')return;
+  await gates(state);
+  const token=jobClaimToken?`job:${jobClaimToken}`:`direct:${opaqueToken()}`;
+  const claimed=await db.whatsAppFollowupMessage.updateMany({where:{id,status:'QUEUED'},data:{status:'PROCESSING',processingAt:new Date(),sendStartedAt:null,claimToken:token,attemptCount:{increment:1},error:null}});
+  if(!claimed.count)return;
+  const message=await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id}});
+  try{
+    const provider=providerOverride||whatsappProvider(state.sender);
+    const result=await provider.sendMessage({to:message.recipient,body:decrypt(message.encryptedBody),parameters:[],messageId:id,purpose:'WHATSAPP_FOLLOWUP',followupClaimToken:token});
+    if(!result.id)throw new UncertainDelivery('WhatsApp returned no submission identifier.');
+    await transact(async tx=>{
+      const current=await tx.whatsAppFollowupMessage.findFirst({where:{id,status:'PROCESSING',claimToken:token}});
+      if(current)await submitted(tx,current,result.id);
+    });
+  }catch(error){
+    if(error instanceof AppError&&['DISCONNECTED','PAUSED','WORK_CANCELLED'].includes(error.code)){
+      const current=await context(id,organizationId);
+      const obsolete=!current||current.conversation.status==='OPTED_OUT'||['QUESTION','REMINDER','CLARIFICATION'].includes(message.kind)&&current.conversation.questionIndex!==message.questionIndex;
+      await db.whatsAppFollowupMessage.updateMany({where:{id,status:'PROCESSING',claimToken:token},data:{status:obsolete?'CANCELLED':'QUEUED',claimToken:null,error:error.message}});throw error;
+    }
+    const ambiguous=error instanceof UncertainDelivery||!(error instanceof AppError);
+    await uncertain(message,ambiguous?'WhatsApp acceptance is uncertain. Check the linked account before confirming or retrying.':(error as AppError).message,ambiguous?'UNCERTAIN':'FAILED');
+  }
+}
+
+let maintenanceCursor:string|undefined;
+export async function maintainWhatsAppFollowups(){
+  await ensureWhatsAppFollowupStorage();
+  for(const message of await db.whatsAppFollowupMessage.findMany({where:{status:'PROCESSING',processingAt:{lt:new Date(Date.now()-5*60000)}},take:100}))await uncertain(message,'The worker stopped during submission. Verify this message in WhatsApp.');
+  const batch=await db.whatsAppFollowupConversation.findMany({where:{status:{in:['ASKING','WAITING_ANSWER']},...(maintenanceCursor?{id:{gt:maintenanceCursor}}:{})},orderBy:{id:'asc'},take:100});
+  maintenanceCursor=batch.length?batch[batch.length-1].id:undefined;
+  for(const entry of batch)await transact(async tx=>{
+    let conversation=await tx.whatsAppFollowupConversation.findUnique({where:{id:entry.id}});
+    if(!conversation||!['ASKING','WAITING_ANSWER'].includes(conversation.status))return;
+    const rule=await tx.whatsAppFollowupRule.findUnique({where:{id:conversation.ruleId}});
+    if(!rule?.enabled)return;
+    await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
+    conversation=await consumeAnswer(tx,conversation);
+    for(const message of await tx.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(tx,message);
+    const config=snapshot(conversation.config);
+    if(conversation.status!=='WAITING_ANSWER'||!config.maxReminders||Date.now()-conversation.lastInboundAt.getTime()>=windowMs)return;
+    const reminders=await tx.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,kind:'REMINDER',questionIndex:conversation.questionIndex},orderBy:{createdAt:'desc'}});
+    if(reminders.length>=config.maxReminders||reminders.some(m=>['QUEUED','PROCESSING','UNCERTAIN','FAILED'].includes(m.status)))return;
+    const last=Math.max(conversation.lastInboundAt.getTime(),conversation.questionSentAt?.getTime()||0,reminders[0]?.submittedAt?.getTime()||0);
+    if(Date.now()-last<config.reminderAfterMinutes*60000)return;
+    await queue(tx,conversation,`reminder:${conversation.questionIndex}:${reminders.length}`,'REMINDER',`Just following up about ${conversation.project}.\n${render(config.questions[conversation.questionIndex].text,conversation)}\nReply STOP to stop automatic messages.`,conversation.phone,conversation.questionIndex,messageId(conversation.id,`question:${conversation.questionIndex}`));
+  });
+}
+
+async function publicRule(rule:WhatsAppFollowupRule):Promise<FollowupRule>{
+  const config=configSchema.parse(rule.config);
+  return {...config,id:rule.id,enabled:rule.enabled,activatedAt:rule.activatedAt?.toISOString()||null,createdAt:rule.createdAt.toISOString(),updatedAt:rule.updatedAt.toISOString(),conversationCount:await db.whatsAppFollowupConversation.count({where:{ruleId:rule.id}})};
+}
+async function publicConversation(conversation:Conversation):Promise<FollowupConversation>{
+  const config=snapshot(conversation.config);
+  return {id:conversation.id,ruleId:conversation.ruleId,ruleName:config.ruleName,accountId:conversation.senderId,name:conversation.name,phone:conversation.phone,project:conversation.project,status:conversation.status as FollowupConversation['status'],forwardStatus:conversation.forwardStatus as FollowupConversation['forwardStatus'],questionIndex:conversation.questionIndex,questions:config.questions,answers:answers(conversation),recipient:conversation.recipient as {name:string;phone:string}|null,startedAt:conversation.startedAt.toISOString(),lastInboundAt:conversation.lastInboundAt.toISOString(),lastOutboundAt:conversation.lastOutboundAt?.toISOString()||null,ad:conversation.ad as IncomingWhatsAppMessage['ad'],error:conversation.error};
+}
+async function conversationFor(id:string,organizationId:string){
+  const conversation=await db.whatsAppFollowupConversation.findFirst({where:{id,organizationId}});
+  if(!conversation)throw new AppError(404,'WhatsApp lead not found.');return conversation;
+}
+async function ruleFor(id:string,organizationId:string){const rule=await db.whatsAppFollowupRule.findFirst({where:{id,organizationId}});if(!rule)throw new AppError(404,'WhatsApp follow-up not found.');return rule;}
+export async function whatsappFollowupAction(path:string[],method:string,request:Request,user:User){
+  if(user.role!=='SUPER_ADMIN')throw new AppError(403,'Sign in with the administrator account to manage WhatsApp follow-ups.');
+  await ensureWhatsAppFollowupStorage();
+  const organizationId=user.organizationId;
+  const input=async()=>{if(Number(request.headers.get('content-length')||0)>100000)throw new AppError(413,'Request is too large.');return request.json();};
+  if(!path.length&&method==='GET'){
+    const params=new URL(request.url).searchParams;
+    const page=Math.floor(Math.max(1,Math.min(1000,Number(params.get('page'))||1)));
+    const where={organizationId,...(params.get('ruleId')?{ruleId:params.get('ruleId')!}:{}),...(params.get('status')?{status:params.get('status')!}:{})};
+    const [rules,conversations,total,summary,needsReview]=await Promise.all([db.whatsAppFollowupRule.findMany({where:{organizationId},orderBy:{createdAt:'asc'}}),db.whatsAppFollowupConversation.findMany({where,orderBy:{startedAt:'desc'},skip:(page-1)*25,take:25}),db.whatsAppFollowupConversation.count({where}),db.whatsAppFollowupConversation.groupBy({by:['status'],where:{organizationId},_count:true}),db.whatsAppFollowupConversation.count({where:{organizationId,OR:[{status:'NEEDS_REVIEW'},{forwardStatus:{in:['FAILED','UNCERTAIN']}},{error:{not:null}}]}})]);
+    const count=(statuses:string[])=>summary.filter(s=>statuses.includes(s.status)).reduce((sum,s)=>sum+s._count,0);
+    return {rules:await Promise.all(rules.map(publicRule)),conversations:await Promise.all(conversations.map(publicConversation)),total,page,pageSize:25,summary:{total:count(summary.map(s=>s.status)),waiting:count(['ASKING','WAITING_ANSWER']),completed:count(['COMPLETED']),needsReview}} satisfies FollowupState;
+  }
+  if(!path.length&&method==='POST'||path.length===1&&method==='PUT'){
+    const config=configSchema.parse(await input());
+    const account=await db.sender.findFirst({where:{id:config.accountId,organizationId,provider:'WEB'}});
+    if(!account)throw new AppError(404,'WhatsApp account not found.');
+    const existing=path[0]?await ruleFor(path[0],organizationId):null;
+    if(existing&&existing.senderId!==config.accountId)throw new AppError(400,'An existing setup keeps its WhatsApp account. Create a setup for the other account.');
+    if(!existing&&await db.whatsAppFollowupRule.findUnique({where:{senderId:config.accountId}}))throw new AppError(409,'This account already has a follow-up setup. Edit its existing setup.');
+    const value=json({...config,revision:opaqueToken(),ruleName:config.name});
+    let rule:WhatsAppFollowupRule;
+    try{rule=existing?await db.whatsAppFollowupRule.update({where:{id:existing.id},data:{name:config.name,config:value,version:{increment:1}}}):await db.whatsAppFollowupRule.create({data:{organizationId,senderId:config.accountId,name:config.name,config:value}});}catch(error){if((error as {code?:string}).code==='P2002')throw new AppError(409,'This account already has a follow-up setup. Edit its existing setup.');throw error;}
+    await audit(user.id,existing?'UPDATE_WHATSAPP_FOLLOWUP':'CREATE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);return publicRule(rule);
+  }
+  if(path.length===2&&path[1]==='enabled'&&method==='PUT'){
+    const rule=await ruleFor(path[0],organizationId),{enabled}=z.object({enabled:z.boolean()}).parse(await input());
+    if(enabled){await requireWhatsAppWorker();if((await db.sender.findFirst({where:{id:rule.senderId,organizationId,provider:'WEB'}}))?.status!=='CONNECTED')throw new AppError(409,'Connect this WhatsApp account before activating follow-up.');}
+    const updated=await db.whatsAppFollowupRule.update({where:{id:rule.id},data:{enabled,...(enabled&&!rule.enabled?{activatedAt:new Date()}:{}),version:{increment:1}}});
+    if(enabled)for(const conversation of await db.whatsAppFollowupConversation.findMany({where:{ruleId:rule.id,status:{notIn:['PAUSED','OPTED_OUT']}},take:500}))for(const message of await db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(db,message);
+    await audit(user.id,enabled?'ACTIVATE_WHATSAPP_FOLLOWUP':'PAUSE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);wakeWhatsAppWorker();return publicRule(updated);
+  }
+  if(path[0]==='conversations'&&path.length===2&&method==='GET'){
+    const conversation=await conversationFor(path[1],organizationId);
+    const [incoming,outgoing]=await Promise.all([db.whatsAppFollowupIncoming.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{receivedAt:'desc'},take:100}),db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{createdAt:'desc'},take:100})]);
+    return {...await publicConversation(conversation),messages:[...incoming.map(m=>({id:m.id,direction:'IN' as const,kind:m.hasMedia&&!decrypt(m.encryptedBody)?'MEDIA':'REPLY',body:decrypt(m.encryptedBody)||'[Media reply received]',status:'RECEIVED',recipient:conversation.phone,createdAt:m.receivedAt.toISOString(),error:null})),...outgoing.map(m=>({id:m.id,direction:'OUT' as const,kind:m.kind,body:decrypt(m.encryptedBody),status:m.status,recipient:m.recipient,createdAt:m.createdAt.toISOString(),error:m.error,manuallyConfirmed:m.manualResolution==='SENT'}))].sort((a,b)=>a.createdAt.localeCompare(b.createdAt))} satisfies FollowupConversationDetail;
+  }
+  if(path[0]==='conversations'&&path[2]==='paused'&&path.length===3&&method==='PUT'){
+    const {paused}=z.object({paused:z.boolean()}).parse(await input());
+    const conversation=await conversationFor(path[1],organizationId);
+    if(conversation.status==='OPTED_OUT')throw new AppError(409,'This contact opted out. Automatic messages cannot be resumed.');
+    if(!paused&&conversation.status!=='PAUSED')throw new AppError(409,'Only manually paused leads can be resumed. Review uncertain messages separately.');
+    const changed=await db.whatsAppFollowupConversation.updateMany({where:{id:conversation.id,organizationId,version:conversation.version,status:conversation.status},data:{version:{increment:1},...(paused?{status:'PAUSED',resumeStatus:conversation.status==='PAUSED'?conversation.resumeStatus:conversation.status}:{status:conversation.resumeStatus||'ASKING',resumeStatus:null})}});
+    if(!changed.count)throw new AppError(409,'This lead changed while saving. Reload its latest status before trying again.');
+    const updated=await conversationFor(conversation.id,organizationId);
+    if(!paused)for(const message of await db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(db,message);
+    await audit(user.id,paused?'PAUSE_WHATSAPP_LEAD':'RESUME_WHATSAPP_LEAD','whatsapp-conversation',conversation.id);return publicConversation(updated);
+  }
+  if(path[0]==='messages'&&path[2]==='resolve'&&path.length===3&&method==='PUT'){
+    const {resolution}=z.object({resolution:z.enum(['SENT','NOT_SENT'])}).parse(await input());
+    const message=await db.whatsAppFollowupMessage.findFirst({where:{id:path[1],organizationId,status:{in:['UNCERTAIN','FAILED']}}});
+    if(!message)throw new AppError(404,'Message awaiting review not found.');
+    await transact(async tx=>{
+      const current=await tx.whatsAppFollowupMessage.findFirst({where:{id:message.id,organizationId,status:{in:['UNCERTAIN','FAILED']}}});
+      if(!current)throw new AppError(409,'This message was already resolved.');
+      const conversation=await tx.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:message.conversationId}});
+      if(customerKinds.has(message.kind)&&(conversation.status==='NEEDS_REVIEW'||conversation.status==='PAUSED'&&conversation.resumeStatus==='NEEDS_REVIEW')){
+        const restored=conversation.questionIndex>=snapshot(conversation.config).questions.length?'COMPLETED':message.kind==='QUESTION'?'ASKING':conversation.questionSentAt?'WAITING_ANSWER':'ASKING';
+        await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{...(conversation.status==='PAUSED'?{resumeStatus:restored}:{status:restored}),error:null}});
+      }
+      if(resolution==='SENT')await submitted(tx,current,null,true);
+      else{
+        const retried=await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'QUEUED',claimToken:null,error:null,manualResolution:'NOT_SENT'}});
+        if(forwardKinds.has(message.kind))await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{forwardStatus:'QUEUED',error:null}});
+        await kick(tx,retried);
+      }
+    });
+    await audit(user.id,resolution==='SENT'?'CONFIRM_WHATSAPP_FOLLOWUP_SENT':'RETRY_CONFIRMED_UNSENT_WHATSAPP_FOLLOWUP','whatsapp-followup-message',message.id);return {resolved:true};
+  }
+  throw new AppError(404,'WhatsApp follow-up endpoint not found.');
+}

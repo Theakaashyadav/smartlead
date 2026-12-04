@@ -422,3 +422,43 @@ CREATE INDEX "SyncLog_sheetId_createdAt_idx" ON "SyncLog"("sheetId", "createdAt"
 
 -- CreateIndex
 CREATE INDEX "AuditLog_entityType_entityId_idx" ON "AuditLog"("entityType", "entityId");
+
+-- Independent WhatsApp ad-inquiry questionnaires.
+
+CREATE TABLE IF NOT EXISTS "WhatsAppFollowupRule" (
+ "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "senderId" TEXT NOT NULL,
+ "name" TEXT NOT NULL, "enabled" BOOLEAN NOT NULL DEFAULT false, "activatedAt" DATETIME,
+ "config" JSONB NOT NULL, "cursor" INTEGER NOT NULL DEFAULT 0, "version" INTEGER NOT NULL DEFAULT 1,
+ "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WhatsAppFollowupRule_senderId_key" ON "WhatsAppFollowupRule"("senderId");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupRule_organizationId_createdAt_idx" ON "WhatsAppFollowupRule"("organizationId","createdAt");
+CREATE TABLE IF NOT EXISTS "WhatsAppFollowupConversation" (
+ "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "ruleId" TEXT NOT NULL, "senderId" TEXT NOT NULL,
+ "phone" TEXT NOT NULL, "name" TEXT NOT NULL, "project" TEXT NOT NULL, "ad" JSONB, "config" JSONB NOT NULL,
+ "answers" JSONB NOT NULL, "recipient" JSONB, "status" TEXT NOT NULL DEFAULT 'ASKING', "resumeStatus" TEXT,
+ "forwardStatus" TEXT NOT NULL DEFAULT 'NOT_READY', "questionIndex" INTEGER NOT NULL DEFAULT 0,
+ "questionSentAt" DATETIME, "lastInboundAt" DATETIME NOT NULL, "lastOutboundAt" DATETIME, "completedAt" DATETIME,
+ "error" TEXT, "version" INTEGER NOT NULL DEFAULT 1, "startedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_organizationId_startedAt_idx" ON "WhatsAppFollowupConversation"("organizationId","startedAt");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_ruleId_phone_startedAt_idx" ON "WhatsAppFollowupConversation"("ruleId","phone","startedAt");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_status_updatedAt_idx" ON "WhatsAppFollowupConversation"("status","updatedAt");
+CREATE TABLE IF NOT EXISTS "WhatsAppFollowupIncoming" (
+ "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "conversationId" TEXT NOT NULL,
+ "senderId" TEXT NOT NULL, "providerMessageId" TEXT NOT NULL, "encryptedBody" TEXT NOT NULL,
+ "hasMedia" BOOLEAN NOT NULL DEFAULT false, "questionIndex" INTEGER, "processed" BOOLEAN NOT NULL DEFAULT false,
+ "timestamp" DATETIME NOT NULL, "receivedAt" DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupIncoming_conversationId_questionIndex_processed_idx" ON "WhatsAppFollowupIncoming"("conversationId","questionIndex","processed");
+CREATE TABLE IF NOT EXISTS "WhatsAppFollowupMessage" (
+ "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "conversationId" TEXT NOT NULL,
+ "senderId" TEXT NOT NULL, "kind" TEXT NOT NULL, "questionIndex" INTEGER, "recipient" TEXT NOT NULL,
+ "encryptedBody" TEXT NOT NULL, "dependsOnId" TEXT, "status" TEXT NOT NULL DEFAULT 'QUEUED',
+ "attemptCount" INTEGER NOT NULL DEFAULT 0, "processingAt" DATETIME, "sendStartedAt" DATETIME, "claimToken" TEXT,
+ "providerMessageId" TEXT, "submittedAt" DATETIME, "error" TEXT, "manualResolution" TEXT,
+ "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_conversationId_status_idx" ON "WhatsAppFollowupMessage"("conversationId","status");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_status_processingAt_idx" ON "WhatsAppFollowupMessage"("status","processingAt");

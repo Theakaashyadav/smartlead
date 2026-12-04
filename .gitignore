@@ -16,3 +16,4 @@ coverage/
 *.log
 .sessions/
 tools/*.exe
+.hostinger/

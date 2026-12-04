@@ -383,3 +383,91 @@ model RateLimit {
   count Int @default(1)
   expiresAt DateTime
 }
+
+model WhatsAppFollowupRule {
+  id String @id  @default(cuid())
+  organizationId String
+  senderId String @unique
+  name String
+  enabled Boolean @default(false)
+  activatedAt DateTime?
+  config Json
+  cursor Int @default(0)
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([organizationId, createdAt])
+
+}
+
+model WhatsAppFollowupConversation {
+  id String @id
+  organizationId String
+  ruleId String
+  senderId String
+  phone String
+  name String
+  project String
+  ad Json?
+  config Json
+  answers Json
+  recipient Json?
+  status String @default("ASKING")
+  resumeStatus String?
+  forwardStatus String @default("NOT_READY")
+  questionIndex Int @default(0)
+  questionSentAt DateTime?
+  lastInboundAt DateTime
+  lastOutboundAt DateTime?
+  completedAt DateTime?
+  error String?
+  version Int @default(1)
+  startedAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([organizationId, startedAt])
+  @@index([ruleId, phone, startedAt])
+  @@index([status, updatedAt])
+
+}
+
+model WhatsAppFollowupIncoming {
+  id String @id
+  organizationId String
+  conversationId String
+  senderId String
+  providerMessageId String
+  encryptedBody String
+  hasMedia Boolean @default(false)
+  questionIndex Int?
+  processed Boolean @default(false)
+  timestamp DateTime
+  receivedAt DateTime
+  @@index([conversationId, questionIndex, processed])
+
+}
+
+model WhatsAppFollowupMessage {
+  id String @id
+  organizationId String
+  conversationId String
+  senderId String
+  kind String
+  questionIndex Int?
+  recipient String
+  encryptedBody String
+  dependsOnId String?
+  status String @default("QUEUED")
+  attemptCount Int @default(0)
+  processingAt DateTime?
+  sendStartedAt DateTime?
+  claimToken String?
+  providerMessageId String?
+  submittedAt DateTime?
+  error String?
+  manualResolution String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([conversationId, status])
+  @@index([status, processingAt])
+
+}

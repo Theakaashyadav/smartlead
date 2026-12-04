@@ -2,6 +2,20 @@
 
 A simple Google Sheets → WhatsApp lead sender. Log in, connect multiple sheets and WhatsApp accounts, then choose a sending account and recipients for each sheet. Leads go to one selected person or group at a time in order, then repeat.
 
+## WhatsApp ad lead follow-ups
+
+Open **Follow-ups → Create follow-up** to configure the linked WhatsApp account that receives Meta/Instagram ad enquiries. Each account has one editable setup. Add a fallback project name and optional ad ID, URL, or title mappings; write a greeting and ordered questions; then choose contacts or groups, leads per turn, and executive/owner notification recipients. `{name}`, `{project}`, and `{phone}` are supported in greeting/question text. The contact's WhatsApp display name supplies the lead name.
+
+Choose **Immediately** to share the new lead's name, project, and phone while the conversation continues, or **After all answers** to share those details plus every question and answer. Long summaries are split into ordered messages without dropping answers. Recipients rotate using the same consecutive lead counts as sheets. Executive and owner confirmations follow successful lead sharing. Existing conversations keep the setup they started with; edits apply to new leads.
+
+New setups are saved **paused**. Select **Activate follow-up** when ready. Automation listens only for new individual ad enquiries after activation; it never scans old chats or starts a questionnaire in a group. WhatsApp must supply explicit ad/CTWA metadata, either on the incoming message or its live automated-ad greeting context. Generic link previews do not qualify. Ad titles are used when meaningful; configured mappings and the fallback project handle missing/generic titles. Project names cannot be reliably read from creative-image pixels alone. This uses the account linked in the WhatsApp tab and does not require a separate Cloud API connection.
+
+The greeting is followed by the first question. Each subsequent question waits for the preceding answer and confirmed question submission. Media-only replies request a text answer without skipping the question. **Incoming leads** shows the collected answers, sharing state, original ad details, and message activity. Pause a lead to hand it over manually. `STOP` and other supported opt-outs stop automation and cannot be resumed automatically. Completed contacts can start another ad enquiry after 24 hours; opted-out contacts stay excluded.
+
+Reminders are optional and off by default. They are bounded to two per question and stop after an answer, opt-out, pause, or 24 hours without a customer message. Outgoing work is durable and shares the existing send pacing. Duplicate events do not create duplicate leads or sends. Uncertain submissions stop for review: check WhatsApp, then explicitly confirm **Sent** or **Not sent** before retrying. No demo/customer messages are sent merely by deploying this feature.
+
+Follow-up data uses separate `WhatsAppFollowup*` tables/collections, not Google Sheet lead records. Startup creates the required storage and indexes idempotently, preserving existing sheets, accounts, encryption keys, and sessions. MongoDB and the SQLite demo are both supported.
+
 ## Separate organisations
 
 Use **Create an account** on the login page (or `/register`) for each organisation. Enter your name, organisation name, mobile number, and a four-digit PIN. Indian mobile numbers need no country code. Each registration opens an empty workspace with its own WhatsApp connection, Google Sheets, contacts, recipients, leads, credentials, settings, and job history. Administrators can access only their own organisation. Users added through the team API belong to the inviting administrator's organisation; use registration for an independent organisation.

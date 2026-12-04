@@ -11,13 +11,15 @@ import { socketAuthState } from './whatsapp-socket-auth';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
 import { UncertainDelivery, type SendInput, type WhatsAppProvider } from './whatsapp';
 import { redactSessionLogs } from './session-log-redaction';
+import { captureSocketAutomatedAdContext, clearIncomingAdContext, normalizeSocketIncomingMessage, persistIncomingMessage } from './whatsapp-incoming';
+import { assertMessageSubmission } from './message-submission';
 
 type Session = {
   id: string; stopped: boolean; connected: boolean; attempts: number; pairing: boolean;
   phase: string;
   auth?: Awaited<ReturnType<typeof socketAuthState>>; socket?: WASocket;
   opening?: Promise<void>; retry?: ReturnType<typeof setTimeout>; deadline?: ReturnType<typeof setTimeout>;
-  events: Promise<void>; background: Promise<void>; warming?: Promise<void>;
+  events: Promise<void>; background: Promise<void>; incoming:Promise<void>; warming?: Promise<void>;
   contactsLoaded: boolean;
   contacts: Map<string, WhatsAppContact>; recipients: Map<string, { jid: string; expiresAt: number }>;
   recentMessages: Map<string,{body:string;expiresAt:number}>;
@@ -79,6 +81,7 @@ async function fail(session: Session) {
   session.auth?.dispose();
   session.socket?.end(new Error('WhatsApp connection stopped'));
   if (sessions.get(session.id) !== session) return;
+  clearIncomingAdContext(session.id);
   sessions.delete(session.id);
   console.error(JSON.stringify({ event: 'whatsapp_socket_failed', reason: 'CONNECTION_OR_STORAGE' }));
   await db.sender.updateMany({ where: { id: session.id, status: { not: 'DISCONNECTING' } }, data: { status: 'ERROR', qrCode: null, lastError: 'The WhatsApp connection stopped. Check the server database connection, then try again.' } }).catch(() => {});
@@ -143,6 +146,7 @@ async function hydrateContacts(session: Session) {
 }
 
 function clearSessionMemory(session: Session) {
+  if(sessions.get(session.id)===session||!sessions.has(session.id))clearIncomingAdContext(session.id);
   session.contacts.clear(); session.recipients.clear(); session.recentMessages.clear();
   session.pendingContacts.clear(); session.contactMappings.clear(); session.namesHydrated = false;
   session.missingContactKeys.clear(); session.requestedContactKeys.clear();
@@ -412,7 +416,24 @@ async function open(session: Session) {
     for (const mapping of event.lidPnMappings || []) if (mapping.lid.endsWith('@lid') && phoneFromJid(mapping.pn)) session.contactMappings.set(mapping.lid, mapping.pn);
     await saveContacts(session, event.contacts); await reconcile(session, event.messages);
   }, true));
-  socket.ev.on('messages.upsert', event => handle(() => reconcile(session, event.messages), true));
+  socket.ev.on('messages.upsert', event => {
+    const receivedAt=Date.now();
+    handle(() => reconcile(session, event.messages), true);
+    if(event.type!=='notify')return;
+    const active=()=>!session.stopped&&session.socket===socket;
+    const resolvePhone=async(jid:string)=>session.contactMappings.get(jid)||await socket!.signalRepository.lidMapping.getPNForLID(jid);
+    // Inspect the entire live batch first: WhatsApp can emit the customer's
+    // message before its own Meta automated greeting carrying the creative.
+    const adContexts=Promise.all(event.messages.map(message=>captureSocketAutomatedAdContext(session.id,message,{receivedAt,resolvePhone,isActive:active})));
+    session.incoming=session.incoming.then(async()=>{
+      await adContexts;
+      for(const message of event.messages){
+        if(!active())return;
+        const incoming=await normalizeSocketIncomingMessage(session.id,message,{receivedAt,contactName:phone=>session.contacts.get(phone)?.name,resolvePhone});
+        if(incoming)try{await persistIncomingMessage(incoming,active);}catch{console.error(JSON.stringify({event:'whatsapp_incoming_capture_failed',transport:'socket'}));}
+      }
+    }).catch(()=>{console.error(JSON.stringify({event:'whatsapp_incoming_capture_failed',transport:'socket'}));});
+  });
   socket.ev.on('connection.update', event => {
     if (event.connection === 'close') {
       closed = true;
@@ -506,7 +527,7 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     await disconnecting.get(this.sender.id);
     const existing = sessions.get(this.sender.id);
     if (existing && !existing.stopped) { await existing.opening; return; }
-    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, pairing: false, phase: 'STARTING', events: Promise.resolve(), background: Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false, missingContactKeys: new Set(), requestedContactKeys: new Map(), contactSyncBlocked: false, contactSyncError: null, contactSyncStatus: 'SYNCING' };
+    const session: Session = { id: this.sender.id, stopped: false, connected: false, attempts: 0, pairing: false, phase: 'STARTING', events: Promise.resolve(), background: Promise.resolve(), incoming:Promise.resolve(), contactsLoaded: false, contacts: new Map(), recipients: new Map(),recentMessages:new Map(),pendingContacts:new Map(),contactMappings:new Map(),namesHydrated:false, missingContactKeys: new Set(), requestedContactKeys: new Map(), contactSyncBlocked: false, contactSyncError: null, contactSyncStatus: 'SYNCING' };
     sessions.set(this.sender.id, session);
     session.opening = (async () => {
       // A worker may hold an old sender snapshot while logout completes. Apply
@@ -588,13 +609,16 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     const { generateMessageIDV2 } = await import('baileys');
     const messageId = generateMessageIDV2(socket.user?.id);
     if (input.messageId) {
-      const claimed = input.purpose==='EXECUTIVE_LEAD_SENT_NOTIFICATION'
+      const claimed = input.purpose==='WHATSAPP_FOLLOWUP'
+        ? await db.whatsAppFollowupMessage.updateMany({where:{id:input.messageId,senderId:this.sender.id,status:'PROCESSING',...(input.followupClaimToken!==undefined?{claimToken:input.followupClaimToken}:{})},data:{providerMessageId:providerId(this.sender.id,messageId)}})
+        : input.purpose==='EXECUTIVE_LEAD_SENT_NOTIFICATION'
         ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING',executiveNotificationStatus:'PROCESSING'},data:{executiveNotificationProviderMessageId:providerId(this.sender.id,messageId)}})
         : input.purpose==='LEAD_SENT_NOTIFICATION'
         ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING'},data:{notificationProviderMessageId:providerId(this.sender.id,messageId)}})
         : await db.message.updateMany({ where: { id: input.messageId, senderId: this.sender.id, status: 'PROCESSING' }, data: { providerMessageId: providerId(this.sender.id, messageId) } });
-      if (!claimed.count) throw new AppError(409, 'This message was cancelled or its sheet was deleted.', 'WORK_CANCELLED');
+      if (!claimed.count) throw new AppError(409, 'This message was cancelled or is no longer processing.', 'WORK_CANCELLED');
     }
+    await assertMessageSubmission(input,this.sender.id);
     try {
       // WhatsApp can request a short protocol retry after the processing row is
       // removed. Keep its body in bounded RAM only, never in lasting storage.

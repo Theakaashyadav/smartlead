@@ -16,6 +16,7 @@ import { SEND_INTERVAL_MS, WORKER_IDLE_MS } from './automation-policy';
 import { recoverSheetOutputs, recoverUnavailableSheetWrites } from './sheet-output-recovery';
 import { ensureTemporaryStorage, maintainTemporaryStorage } from './temporary-leads';
 import { waitForWhatsAppCommand, whatsappCommandVersion } from './whatsapp-worker-wake';
+import { ensureWhatsAppFollowupStorage, maintainWhatsAppFollowups } from './whatsapp-followup';
 
 export function startWorkerService({closeDatabase=false}={}){
   const controller=new AbortController();
@@ -30,6 +31,8 @@ export function startWorkerService({closeDatabase=false}={}){
   async function run(){
     await databaseHealth();databaseReady=true;
     await ensureTemporaryStorage();
+    stage='whatsapp-followup-storage';
+    await ensureWhatsAppFollowupStorage();
     stage='lease';
     let waiting=false;
     while(!stopping()&&!await lease.acquire()){
@@ -97,7 +100,7 @@ export function startWorkerService({closeDatabase=false}={}){
         socketWhatsApp()?loop('restore',restore,15000):restore(),
         loop('connect',()=>drainJobs(10,0,undefined,()=>!stopping(),['CONNECT']),WORKER_IDLE_MS,true),
         loop('disconnect',()=>drainJobs(10,0,undefined,()=>!stopping(),['DISCONNECT']),WORKER_IDLE_MS,true),
-        loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['ASSIGN','SEND','NOTIFY','TEST_FLOW']),WORKER_IDLE_MS),
+        loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['ASSIGN','SEND','NOTIFY','TEST_FLOW','WHATSAPP_FOLLOWUP']),WORKER_IDLE_MS),
         loop('sheets',async()=>{
           const maintenance=Date.now()-maintainedAt>=60000;
           await scheduleJobs(isDemo(),maintenance);if(maintenance)maintainedAt=Date.now();
@@ -106,6 +109,7 @@ export function startWorkerService({closeDatabase=false}={}){
         loop('writeback',()=>drainJobs(10,0,undefined,()=>!stopping(),['WRITEBACK']),250),
         loop('contacts',()=>drainJobs(5,0,undefined,()=>!stopping(),['CONTACTS']),1000),
         loop('temporary-storage',()=>maintainTemporaryStorage(),5000),
+        loop('whatsapp-followups',()=>maintainWhatsAppFollowups(),5000),
         (async()=>{if(!isDemo()){await recoverSheetOutputs();await recoverUnavailableSheetWrites();}})(),
       ];
       try{await Promise.all(loops);}catch(error){controller.abort();await Promise.allSettled(loops);throw error;}

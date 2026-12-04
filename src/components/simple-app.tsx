@@ -7,6 +7,7 @@ import { ArrowLeft, ArrowRight, Check, FileSpreadsheet, FlaskConical, LogOut, Me
 import { api, Button, Field, Modal, Select } from './ui';
 import { isWhatsAppGroup, type WhatsAppContact } from '@/lib/simple-shared';
 import { WhatsAppAccounts } from './whatsapp-accounts';
+import { WhatsAppFollowups } from './whatsapp-followups';
 import { PhoneLoginSettings } from './phone-login-settings';
 import { ConnectSheet } from './connect-sheet';
 import { ConnectionArt } from './connection-art';
@@ -45,9 +46,9 @@ export function SimpleApp(){
   const connectedCount=accounts.filter(account=>account.status==='CONNECTED').length;
   const connected=connectedCount>0;
   const currentSheet=state?.sheets.find(s=>s.id===recipientSheet);
-  const section=pathname==='/sheets'?'sheets':pathname==='/whatsapp'?'whatsapp':'dashboard';
+  const section=pathname==='/sheets'?'sheets':pathname==='/whatsapp'?'whatsapp':pathname==='/whatsapp-followups'?'whatsapp-followups':'dashboard';
   return <div className="simple-app">
-    <header className="simple-header"><Link className="simple-brand" href="/dashboard"><span><ArrowRight size={21}/></span>SmartLead</Link><nav aria-label="Main navigation"><Link href="/dashboard" aria-current={section==='dashboard'?'page':undefined}>Dashboard</Link><Link href="/sheets" aria-current={section==='sheets'?'page':undefined}>Sheets</Link><Link href="/whatsapp" aria-current={section==='whatsapp'?'page':undefined}>WhatsApp</Link></nav><Button variant="ghost" aria-label="Sign out" onClick={async()=>{await api('auth/logout','POST');window.location.assign('/login');}}><LogOut size={17}/><span>Sign out</span></Button></header>
+    <header className="simple-header"><Link className="simple-brand" href="/dashboard"><span><ArrowRight size={21}/></span>SmartLead</Link><nav aria-label="Main navigation"><Link href="/dashboard" aria-current={section==='dashboard'?'page':undefined}>Dashboard</Link><Link href="/sheets" aria-current={section==='sheets'?'page':undefined}>Sheets</Link><Link href="/whatsapp" aria-current={section==='whatsapp'?'page':undefined}>WhatsApp</Link><Link href="/whatsapp-followups" aria-current={section==='whatsapp-followups'?'page':undefined}>Follow-ups</Link></nav><Button variant="ghost" aria-label="Sign out" onClick={async()=>{await api('auth/logout','POST');window.location.assign('/login');}}><LogOut size={17}/><span>Sign out</span></Button></header>
     <main className="simple-main">
       {state&&<div className="simple-organization" aria-label="Current organisation"><strong>{state.organization.name}</strong><span>{state.user.name} · {state.user.phone?.replace(/^\+91(?=\d{10}$)/,'')||state.user.email}</span><Button onClick={()=>setTestFlowOpen(true)}><FlaskConical size={15}/>Test lead flow</Button><Button variant="ghost" onClick={()=>setLoginSettings(true)}>Login & PIN</Button></div>}
       {state&&loginSettings&&<PhoneLoginSettings user={state.user} onClose={()=>setLoginSettings(false)} onSaved={reload}/>}
@@ -64,6 +65,7 @@ export function SimpleApp(){
           {state.publicSheetWritebackAvailable===false&&state.sheets.length>0&&<p className="alert info">Feedback is saved in SmartLead. Automatic feedback updates to public Google Sheets are unavailable with this connection.</p>}
           {!state.sheets.length?<div className="simple-empty"><FileSpreadsheet size={42}/><h2>Connect your first sheet</h2><p>Paste a Google Sheets link. You can add more sheets whenever you need.</p><Button variant="primary" onClick={()=>setConnectOpen(true)}><Plus size={16}/>Connect sheet</Button></div>:<SheetCards sheets={state.sheets} connected={connected} busy={busy} onRecipients={setRecipientSheet} onScript={connectScript} onToggle={sheet=>action(`sheets/${sheet.id}/pause`,'PUT',{enabled:!sheet.enabled})} onDelete={setDeletingSheet} onWriteback={sheet=>action(`sheets/${sheet.id}/writeback`)} onProject={setProjectSheet} onFeedbackSaved={updateFeedbackLink}/>}
         </>}
+        {section==='whatsapp-followups'&&<WhatsAppFollowups accounts={accounts} workerRunning={state.workerRunning} workerMessage={state.workerMessage}/>}
         {section==='whatsapp'&&<><div className="simple-page-heading"><div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>Your WhatsApp</h1></div></div><WhatsAppAccounts initial={state} onChange={updateWhatsApp} onError={setError}/></>}
         {!state.workerRunning&&(section==='whatsapp'||state.sheets.some(s=>s.enabled)||account&&account.status!=='DISCONNECTED')&&<p role="status" className="simple-worker-note">{state.workerMessage||'WhatsApp connection service is offline. Please try again after it restarts.'}</p>}
       </>}

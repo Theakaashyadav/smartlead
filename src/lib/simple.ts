@@ -1,3 +1,4 @@
+import {whatsappFollowupAction} from './whatsapp-followup';
 import { z } from 'zod';
 import { db } from './db';
 import { isDemo } from './config';
@@ -46,6 +47,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   if(user.role!=='SUPER_ADMIN')throw new AppError(403,'Sign in with the administrator account to connect sheets and WhatsApp.');
   const organizationId=user.organizationId;
   const route=path.join('/');
+  if(path[0]==='whatsapp-followups')return whatsappFollowupAction(path.slice(1),method,request,user);
   const input=async()=>{if(Number(request.headers.get('content-length')||0)>100000)throw new AppError(413,'Request is too large');return request.json();};
   const optionalInput=async()=>request.body===null?{}:input();
   const queryAccountId=()=>accountCommandSchema.parse({accountId:new URL(request.url).searchParams.get('accountId')??undefined}).accountId;
