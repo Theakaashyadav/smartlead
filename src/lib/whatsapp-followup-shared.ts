@@ -2,8 +2,9 @@ export type IncomingWhatsAppMessage={
   accountId:string;messageId:string;from:string;name:string|null;body:string;
   timestamp:number;receivedAt?:number;hasMedia:boolean;
   ad?:{id?:string;title?:string;body?:string;sourceUrl?:string};
+  choice?:{messageId:string;option:string};
 };
-export type FollowupQuestion={id:string;text:string};
+export type FollowupQuestion={id:string;text:string;options?:string[]};
 export type FollowupRecipient={name:string;phone:string;leadCount:number};
 export type FollowupConfig={
   accountId:string;name:string;fallbackProject:string;greeting:string;completionMessage:string;

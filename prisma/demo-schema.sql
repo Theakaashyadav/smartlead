@@ -455,10 +455,11 @@ CREATE INDEX IF NOT EXISTS "WhatsAppFollowupIncoming_conversationId_questionInde
 CREATE TABLE IF NOT EXISTS "WhatsAppFollowupMessage" (
  "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "conversationId" TEXT NOT NULL,
  "senderId" TEXT NOT NULL, "kind" TEXT NOT NULL, "questionIndex" INTEGER, "recipient" TEXT NOT NULL,
- "encryptedBody" TEXT NOT NULL, "dependsOnId" TEXT, "status" TEXT NOT NULL DEFAULT 'QUEUED',
+ "encryptedBody" TEXT NOT NULL, "encryptedPayload" TEXT, "dependsOnId" TEXT, "status" TEXT NOT NULL DEFAULT 'QUEUED',
  "attemptCount" INTEGER NOT NULL DEFAULT 0, "processingAt" DATETIME, "sendStartedAt" DATETIME, "claimToken" TEXT,
  "providerMessageId" TEXT, "submittedAt" DATETIME, "error" TEXT, "manualResolution" TEXT,
  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_conversationId_status_idx" ON "WhatsAppFollowupMessage"("conversationId","status");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_status_processingAt_idx" ON "WhatsAppFollowupMessage"("status","processingAt");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_senderId_providerMessageId_idx" ON "WhatsAppFollowupMessage"("senderId","providerMessageId");

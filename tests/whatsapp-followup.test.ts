@@ -1,6 +1,6 @@
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {db} from '@/lib/db';
-import {decrypt} from '@/lib/security';
+import {decrypt,encrypt} from '@/lib/security';
 import {assertFollowupSubmission,dispatchFollowupMessage,maintainWhatsAppFollowups,receiveFollowupMessage,whatsappFollowupAction} from '@/lib/whatsapp-followup';
 import type {FollowupConfig,FollowupConversationDetail,FollowupRule,FollowupState,IncomingWhatsAppMessage} from '@/lib/whatsapp-followup-shared';
 import {UncertainDelivery,type SendInput,type WhatsAppProvider} from '@/lib/whatsapp';
@@ -61,6 +61,149 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 // Maintenance pages through durable conversations. Two ticks cover a cursor
 // left at the previous page without assuming test-created identifiers sort last.
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
+const choiceQuestions=[{id:'budget',text:'What is your budget?',options:['Under 50 lakh','50–75 lakh','Above 75 lakh']},{id:'city',text:'Which city are you looking in?'}];
+
+describe('multiple-choice WhatsApp questionnaires',()=>{
+  it('validates choices and preserves the existing text-only contract',async()=>{
+    const f=await fixture({},false);
+    expect(f.rule.questions[0]).not.toHaveProperty('options');
+    await expect(f.call([f.rule.id],'PUT',{...f.config,questions:[{id:'text',text:'x'.repeat(500)}]})).resolves.toMatchObject({questions:[{text:'x'.repeat(500)}]});
+    for(const question of [
+      {id:'q',text:'Choice?',options:[]},{id:'q',text:'Choice?',options:['Only one']},
+      {id:'q',text:'Choice?',options:Array.from({length:13},(_,i)=>`Option ${i}`)},
+      {id:'q',text:'Choice?',options:['Yes',' yes ']},{id:'q',text:'Choice?',options:['','Other']},
+      {id:'q',text:'Choice?',options:['x'.repeat(101),'Other']},{id:'q',text:'x'.repeat(256),options:['Yes','No']},
+      {id:'q',text:'Choice?',options:['STOP!','Other']},{id:'q',text:'Choice?',options:['Not interested','Other']},
+    ])await expect(f.call([f.rule.id],'PUT',{...f.config,questions:[question]})).rejects.toMatchObject({name:'ZodError'});
+    const valid=await f.call<FollowupRule>([f.rule.id],'PUT',{...f.config,questions:[{id:'q',text:' Pick one ',options:[' Yes ',' No ']}]});
+    expect(valid.questions).toEqual([{id:'q',text:'Pick one',options:['Yes','No']}]);
+  });
+
+  it('sends a poll, stores the selected label, continues text questions, and shares the mixed answers',async()=>{
+    const f=await fixture({questions:choiceQuestions});const lead=await f.askFirst();const poll=await f.outgoing('QUESTION',lead.id,0);
+    expect(f.sent[1]).toMatchObject({body:choiceQuestions[0].text,poll:{options:choiceQuestions[0].options}});
+    expect(JSON.parse(decrypt(poll.encryptedPayload!))).toEqual({kind:'POLL',options:choiceQuestions[0].options});
+    expect(poll.encryptedPayload).not.toContain('Under 50 lakh');
+    const detail=await f.detail(lead.id);expect(detail.messages.find(message=>message.id===poll.id)?.body).toContain('2. 50–75 lakh');
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'50–75 LAKH'}});
+    expect(await f.conversation()).toMatchObject({status:'ASKING',questionIndex:1,answers:[expect.objectContaining({questionId:'budget',answer:'50–75 lakh'})]});
+    await f.dispatch('QUESTION',lead.id,1);expect(f.sent.at(-1)).not.toHaveProperty('poll');await f.reply('Noida');
+    const shared=await f.outgoing('LEAD',lead.id);expect(decrypt(shared.encryptedBody)).toContain('What is your budget?\n50–75 lakh');expect(decrypt(shared.encryptedBody)).toContain('Which city are you looking in?\nNoida');
+    await f.dispatch('LEAD',lead.id);await f.dispatch('EXECUTIVE',lead.id);await f.dispatch('OWNER',lead.id);
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'SUBMITTED'});
+  });
+
+  it('accepts exact typed labels or numbers and clarifies invalid text/media only once',async()=>{
+    const f=await fixture({questions:choiceQuestions});await f.askFirst();
+    await f.reply('Maybe later');await f.reply('',undefined,{hasMedia:true});await f.reply('Anything');
+    expect(await f.conversation()).toMatchObject({status:'WAITING_ANSWER',questionIndex:0,answers:[]});
+    expect(await db.whatsAppFollowupMessage.count({where:{kind:'CLARIFICATION'}})).toBe(1);
+    await f.reply(' 2 ');expect((await f.conversation()).answers).toEqual([expect.objectContaining({answer:'50–75 lakh'})]);
+    expect((await f.outgoing('CLARIFICATION')).status).toBe('CANCELLED');
+    await f.askFirst('+919800000002');await f.reply('under 50 LAKH','+919800000002');
+    expect((await f.conversation('+919800000002')).answers).toEqual([expect.objectContaining({answer:'Under 50 lakh'})]);
+  });
+
+  it('never starts a lead from a vote and ignores cross-customer/account and stale/retracted poll votes',async()=>{
+    const f=await fixture({questions:choiceQuestions,testMode:true});advance();
+    await f.incoming({choice:{messageId:'not-a-poll',option:'Under 50 lakh'}});expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    const lead=await f.askFirst();const poll=await f.outgoing('QUESTION',lead.id,0);
+    await f.reply('',undefined,{choice:{messageId:'unrelated-poll',option:'Under 50 lakh'}});
+    await f.reply('',undefined,{accountId:f.foreignSender.id,choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    await f.reply('','+919800000002',{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:''}});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);expect((await f.conversation()).answers).toEqual([]);
+    await f.askFirst('+919800000002');
+    await f.reply('','+919800000002',{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    expect((await f.conversation('+919800000002')).answers).toEqual([]);
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});await f.dispatch('QUESTION',lead.id,1);
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Above 75 lakh'}});
+    expect(await f.conversation()).toMatchObject({status:'WAITING_ANSWER',questionIndex:1,answers:[expect.objectContaining({answer:'Under 50 lakh'})]});
+    await f.reply('Noida');
+    for(const kind of ['THANKS','LEAD','EXECUTIVE','OWNER'])await f.dispatch(kind,lead.id);
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'50–75 lakh'}});
+    expect(await db.whatsAppFollowupConversation.count({where:{phone:lead.phone}})).toBe(1);
+  });
+
+  it('buffers a fast vote only after the poll send starts and consumes the first valid buffered answer',async()=>{
+    const f=await fixture({questions:choiceQuestions});advance();await f.incoming();await f.dispatch('GREETING');const poll=await f.outgoing('QUESTION',undefined,0);
+    const provider={sendMessage:async(input:SendInput)=>{
+      await db.whatsAppFollowupMessage.update({where:{id:poll.id},data:{providerMessageId:'fast-poll-id'}});
+      await f.reply('',undefined,{choice:{messageId:'fast-poll-id',option:'Above 75 lakh'}});
+      expect(await db.whatsAppFollowupIncoming.count({where:{questionIndex:0}})).toBe(0);
+      await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);
+      await f.reply('Not a valid option');await f.reply('',undefined,{choice:{messageId:'fast-poll-id',option:'50–75 lakh'}});await f.reply('1');
+      expect((await f.conversation()).answers).toEqual([]);
+      return {id:'fast-poll-id',status:'SUBMITTED' as const};
+    }} as unknown as WhatsAppProvider;
+    await dispatchFollowupMessage(poll.id,f.user.organizationId,provider);
+    expect(await f.conversation()).toMatchObject({status:'ASKING',questionIndex:1,answers:[expect.objectContaining({answer:'50–75 lakh'})]});
+    expect((await f.outgoing('CLARIFICATION')).status).toBe('CANCELLED');
+  });
+
+  it('retains an uncertain poll ID and buffers its vote until an explicit sent confirmation',async()=>{
+    const f=await fixture({questions:choiceQuestions});advance();await f.incoming();await f.dispatch('GREETING');const poll=await f.outgoing('QUESTION',undefined,0);
+    const provider={sendMessage:async(input:SendInput)=>{
+      await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);
+      await db.whatsAppFollowupMessage.update({where:{id:poll.id},data:{providerMessageId:'uncertain-poll-id'}});
+      throw new UncertainDelivery('Receipt lost after sending the poll');
+    }} as unknown as WhatsAppProvider;
+    await dispatchFollowupMessage(poll.id,f.user.organizationId,provider);await f.reply('',undefined,{choice:{messageId:'uncertain-poll-id',option:'Above 75 lakh'}});
+    expect(await f.conversation()).toMatchObject({status:'NEEDS_REVIEW',answers:[]});
+    await f.call(['messages',poll.id,'resolve'],'PUT',{resolution:'SENT'});
+    expect(await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id:poll.id}})).toMatchObject({providerMessageId:'uncertain-poll-id',status:'SUBMITTED'});
+    expect(await f.conversation()).toMatchObject({status:'ASKING',questionIndex:1,answers:[expect.objectContaining({answer:'Above 75 lakh'})]});
+  });
+
+  it('holds a poll choice during manual handover and keeps STOP permanent',async()=>{
+    const f=await fixture({questions:choiceQuestions});const lead=await f.askFirst(),poll=await f.outgoing('QUESTION',lead.id,0);
+    await f.call(['conversations',lead.id,'paused'],'PUT',{paused:true});await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    expect(await f.conversation()).toMatchObject({status:'PAUSED',answers:[]});
+    await f.call(['conversations',lead.id,'paused'],'PUT',{paused:false});await maintain();expect((await f.conversation()).answers).toEqual([expect.objectContaining({answer:'Under 50 lakh'})]);
+    await f.reply('STOP');await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Above 75 lakh'}});
+    expect(await f.conversation()).toMatchObject({status:'OPTED_OUT',questionIndex:1});expect(await db.whatsAppFollowupMessage.count({where:{status:'QUEUED'}})).toBe(0);
+    await expect(f.call(['conversations',lead.id,'paused'],'PUT',{paused:false})).rejects.toMatchObject({status:409});
+  });
+
+  it('invalidates the old poll binding and transport secret before a confirmed-unsent retry',async()=>{
+    const f=await fixture({questions:choiceQuestions});advance();await f.incoming();await f.dispatch('GREETING');const poll=await f.outgoing('QUESTION',undefined,0);
+    const lost={sendMessage:async(input:SendInput)=>{
+      await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);
+      await db.whatsAppFollowupMessage.update({where:{id:poll.id},data:{providerMessageId:'old-poll-id',encryptedPayload:encrypt(JSON.stringify({kind:'POLL',options:choiceQuestions[0].options,socket:{secret:'old-secret'}}))}});
+      throw new UncertainDelivery('Lost receipt');
+    }} as unknown as WhatsAppProvider;
+    await dispatchFollowupMessage(poll.id,f.user.organizationId,lost);
+    await f.reply('',undefined,{choice:{messageId:'old-poll-id',option:'Under 50 lakh'}});
+    expect(await db.whatsAppFollowupIncoming.count({where:{questionIndex:0,processed:false}})).toBe(1);
+    await f.call(['messages',poll.id,'resolve'],'PUT',{resolution:'NOT_SENT'});
+    const retry=await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id:poll.id}});
+    expect(retry.providerMessageId).toBeNull();expect(JSON.parse(decrypt(retry.encryptedPayload!))).toEqual({kind:'POLL',options:choiceQuestions[0].options});
+    expect(await db.whatsAppFollowupIncoming.count({where:{questionIndex:0,processed:false}})).toBe(0);
+    const replacement={sendMessage:async(input:SendInput)=>{
+      await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);
+      await f.reply('',undefined,{choice:{messageId:'old-poll-id',option:'Under 50 lakh'}});
+      await db.whatsAppFollowupMessage.update({where:{id:poll.id},data:{providerMessageId:'replacement-poll-id'}});
+      return {id:'replacement-poll-id',status:'SUBMITTED' as const};
+    }} as unknown as WhatsAppProvider;
+    await dispatchFollowupMessage(poll.id,f.user.organizationId,replacement);
+    expect(await f.conversation()).toMatchObject({status:'WAITING_ANSWER',questionIndex:0,answers:[]});
+    await f.reply('',undefined,{choice:{messageId:'replacement-poll-id',option:'Above 75 lakh'}});
+    expect((await f.conversation()).answers).toEqual([expect.objectContaining({answer:'Above 75 lakh'})]);
+  });
+
+  it('sends a full expanded prompt before a short poll and keeps prompt gates and reminder options',async()=>{
+    const text='Please tell us your preference for {project}. '.repeat(5),f=await fixture({fallbackProject:'Residence '.repeat(10),adMappings:[],questions:[{id:'choice',text,options:['Apartment','Villa']}],maxReminders:1});
+    expect(text.length).toBeLessThanOrEqual(255);advance();await f.incoming({ad:{title:'Instagram ad'}});const lead=await f.conversation(),greeting=await f.outgoing('GREETING'),prompt=await f.outgoing('QUESTION_PROMPT'),poll=await f.outgoing('QUESTION');
+    expect(prompt.dependsOnId).toBe(greeting.id);expect(poll.dependsOnId).toBe(prompt.id);expect(decrypt(prompt.encryptedBody).length).toBeGreaterThan(255);expect(decrypt(poll.encryptedBody)).toBe('Question 1: choose one answer');
+    await expect(dispatchFollowupMessage(poll.id,f.user.organizationId,f.provider)).rejects.toMatchObject({code:'PAUSED'});
+    await f.dispatch('GREETING');await f.call(['conversations',lead.id,'paused'],'PUT',{paused:true});
+    await expect(dispatchFollowupMessage(prompt.id,f.user.organizationId,f.provider)).rejects.toMatchObject({code:'PAUSED'});
+    await f.call(['conversations',lead.id,'paused'],'PUT',{paused:false});await f.dispatch('QUESTION_PROMPT');expect(f.sent.at(-1)).not.toHaveProperty('poll');await f.dispatch('QUESTION');
+    expect(f.sent.at(-1)).toMatchObject({body:'Question 1: choose one answer',poll:{options:['Apartment','Villa']}});
+    advance(5*60000+1);await maintain();expect(decrypt((await f.outgoing('REMINDER')).encryptedBody)).toContain('1. Apartment\n2. Villa');
+    await f.reply('STOP');expect((await f.outgoing('REMINDER')).status).toBe('CANCELLED');
+  });
+});
 
 describe('WhatsApp lead questionnaires',()=>{
   it('defaults old setups to normal mode and persists a test toggle without activating or changing existing work',async()=>{

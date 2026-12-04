@@ -1,22 +1,101 @@
 import {EventEmitter} from 'node:events';
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 
-const received=vi.hoisted(()=>({capture:vi.fn(),make:vi.fn(),instances:[] as any[]}));
-vi.mock('@/lib/whatsapp-followup',()=>({receiveFollowupMessage:received.capture}));
+const received=vi.hoisted(()=>({capture:vi.fn(),guard:vi.fn(),make:vi.fn(),instances:[] as any[]}));
+vi.mock('@/lib/whatsapp-followup',()=>({receiveFollowupMessage:received.capture,assertFollowupSubmission:received.guard}));
 vi.mock('baileys',async original=>({...await original<typeof import('baileys')>(),default:received.make,fetchLatestWaWebVersion:vi.fn(async()=>({version:[2,3000,1056942037],isLatest:true}))}));
 
-import {incomingPhoneFromJid,normalizeSocketIncomingMessage,normalizeWebIncomingMessage,attachWebIncomingMessages,captureSocketAutomatedAdContext,captureWebAutomatedAdContext,clearIncomingAdContext,persistIncomingMessage} from '@/lib/whatsapp-incoming';
+import {incomingPhoneFromJid,normalizeSocketIncomingMessage,normalizeWebIncomingMessage,normalizeWebPollVote,captureWebFollowupPoll,attachWebIncomingMessages,captureSocketAutomatedAdContext,captureWebAutomatedAdContext,clearIncomingAdContext,persistIncomingMessage} from '@/lib/whatsapp-incoming';
 import {SocketWhatsAppProvider,closeSocketWhatsApp} from '@/lib/whatsapp-socket';
 import {db} from '@/lib/db';
+import {decrypt,encrypt} from '@/lib/security';
+import {ensureWhatsAppFollowupStorage} from '@/lib/whatsapp-followup-storage';
+import {registerWebClient,WebWhatsAppProvider} from '@/lib/whatsapp';
+import {Poll} from 'whatsapp-web.js';
 
 const now=()=>Math.floor(Date.now()/1000);
 const socketMessage=(overrides:Record<string,unknown>={})=>({key:{id:'incoming-one',remoteJid:'919876543211@s.whatsapp.net',fromMe:false},messageTimestamp:now(),pushName:'Yash Patne',message:{conversation:'Hello! Can I get more info on this?'},...overrides});
 const webMessage=(overrides:Record<string,unknown>={})=>({id:{id:'incoming-one',_serialized:'false_919876543211@c.us_incoming-one',fromMe:false},from:'919876543211@c.us',timestamp:now(),type:'chat',body:'Hello',rawData:{isNewMsg:true,notifyName:'Yash Patne'},...overrides});
 const automatedAd=(phone='919876543211@s.whatsapp.net',extra:Record<string,unknown>={})=>socketMessage({key:{id:'meta-greeting',remoteJid:phone,fromMe:true},pushName:'The business name',message:{extendedTextMessage:{text:'Welcome! Please fill out the form below.',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'ad-home-1',title:'Meadows Apartments',containsAutoReply:true,...extra}}}}});
 
-beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);});
+beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);received.guard.mockReset().mockResolvedValue(undefined);});
 afterEach(async()=>{await closeSocketWhatsApp();clearIncomingAdContext();vi.useRealTimers();vi.unstubAllEnvs();vi.restoreAllMocks();});
 afterAll(()=>db.$disconnect());
+
+async function browserPollFixture(){
+  await ensureWhatsAppFollowupStorage();
+  await db.organization.upsert({where:{id:'legacy'},create:{id:'legacy',name:'Browser poll'},update:{}});
+  const sender=await db.sender.create({data:{organizationId:'legacy',name:'Poll account',provider:'WEB',status:'CONNECTED',phone:'+919876543210'}});
+  const rule=await db.whatsAppFollowupRule.create({data:{organizationId:'legacy',senderId:sender.id,name:'Poll',enabled:true,activatedAt:new Date(),config:{}}});
+  const conversation=await db.whatsAppFollowupConversation.create({data:{id:crypto.randomUUID(),organizationId:'legacy',senderId:sender.id,ruleId:rule.id,phone:'+919876543211',name:'Customer',project:'Homes',questionIndex:0,status:'WAITING_ANSWER',questionSentAt:new Date(Date.now()-1000),config:{},answers:[],lastInboundAt:new Date()}});
+  const options=['Investment','Own use'],secret=Array.from({length:32},(_,index)=>index+1),id=`true_919876543211@c.us_poll-${crypto.randomUUID()}`;
+  const message=await db.whatsAppFollowupMessage.create({data:{id:crypto.randomUUID(),organizationId:'legacy',conversationId:conversation.id,senderId:sender.id,kind:'QUESTION',questionIndex:0,recipient:conversation.phone,encryptedBody:encrypt('What is your purpose?'),encryptedPayload:encrypt(JSON.stringify({kind:'POLL',options,web:{secret:Buffer.from(secret).toString('base64')}})),status:'PROCESSING',claimToken:'direct:browser-poll',processingAt:new Date(),sendStartedAt:new Date(Date.now()-1000)}});
+  const parent={id:{_serialized:id,fromMe:true,remote:'919876543211@c.us'},fromMe:true,type:'poll_creation',to:'919876543211@c.us',messageSecret:secret,rawData:{isNewMsg:false}};
+  const vote=(values:Record<string,unknown>={})=>({voter:'919876543211@c.us',selectedOptions:[{localId:0,name:options[0]}],interractedAtTs:Date.now(),parentMessage:parent,...values});
+  return {sender,rule,conversation,message,options,secret,id,parent,vote};
+}
+
+describe('browser and native poll choices',()=>{
+  it('binds the pre-persisted secret to its own poll and accepts a new vote on an old cached parent',async()=>{
+    const f=await browserPollFixture();
+    expect(await captureWebFollowupPoll(f.sender.id,{...f.parent,rawData:{isNewMsg:true}})).toBe(true);
+    const row=await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id:f.message.id}});
+    expect(row.providerMessageId).toBe(f.id);expect(row.encryptedPayload).not.toContain(f.options[0]);
+    expect(await normalizeWebPollVote(f.sender.id,f.vote())).toMatchObject({from:f.conversation.phone,body:f.options[0],choice:{messageId:f.id,option:f.options[0]}});
+    // The browser may not retain the parent model after restart. Its registered
+    // key and local option index still identify the current question exactly.
+    expect(await normalizeWebPollVote(f.sender.id,f.vote({parentMessage:undefined,parentMsgKey:{_serialized:f.id},selectedOptions:[{localId:1}]}))).toMatchObject({body:f.options[1],choice:{messageId:f.id,option:f.options[1]}});
+  });
+
+  it('accepts an early vote through the secret binding and rejects other accounts, contacts, own/group votes, withdrawal and stale polls',async()=>{
+    const f=await browserPollFixture();
+    expect(await normalizeWebPollVote(f.sender.id,f.vote())).toMatchObject({choice:{messageId:f.id}});
+    for(const vote of [f.vote({voter:'919876543210@c.us'}),f.vote({voter:'919876543212@c.us'}),f.vote({selectedOptions:[]}),f.vote({selectedOptions:[{localId:0},{localId:1}]}),f.vote({selectedOptions:[{localId:0,name:'Unknown'}]}),f.vote({parentMessage:{...f.parent,to:'123456@g.us'}}),f.vote({parentMessage:{...f.parent,messageSecret:Array(32).fill(9)}})])expect(await normalizeWebPollVote(f.sender.id,vote)).toBeNull();
+    expect(await normalizeWebPollVote('another-account',f.vote())).toBeNull();
+    expect(await normalizeWebPollVote(f.sender.id,f.vote(),{isActive:()=>false})).toBeNull();
+    const lid=f.vote({voter:{_serialized:'12345@lid'},parentMessage:{...f.parent,to:'12345@lid'}});
+    expect(await normalizeWebPollVote(f.sender.id,lid,{resolvePhone:async()=> '919876543211@c.us'})).toMatchObject({from:f.conversation.phone});
+    await db.whatsAppFollowupConversation.update({where:{id:f.conversation.id},data:{questionIndex:1}});
+    expect(await normalizeWebPollVote(f.sender.id,f.vote())).toBeNull();
+  });
+
+  it('captures one durable answer through vote_update and fences a retired browser/native session',async()=>{
+    const f=await browserPollFixture(),client=new EventEmitter() as any;client.getContactLidAndPhone=async()=>[];
+    let active=true;attachWebIncomingMessages(f.sender.id,client,()=>active);
+    const at=Date.now();client.emit('vote_update',f.vote());
+    await vi.waitFor(()=>expect(received.capture).toHaveBeenCalledOnce());
+    expect(received.capture.mock.calls[0][0]).toMatchObject({receivedAt:at,choice:{messageId:f.id,option:f.options[0]}});
+    active=false;client.emit('vote_update',f.vote({selectedOptions:[{localId:1}]}));
+    await new Promise(resolve=>setTimeout(resolve,20));expect(received.capture).toHaveBeenCalledOnce();
+  });
+
+  it('uses the supported single-choice Poll API and binds its result without a plain-text fallback',async()=>{
+    const f=await browserPollFixture(),client=new EventEmitter() as any;
+    client.getState=async()=> 'CONNECTED';client.getContactLidAndPhone=async()=>[];client.pupPage={evaluate:async()=>{}};client.getNumberId=async()=>({_serialized:'919876543211@c.us'});
+    client.sendMessage=vi.fn(async(_to:string,content:Poll)=>{
+      expect(content).toBeInstanceOf(Poll);expect(content.pollName).toBe('What is your purpose?');
+      expect(content.pollOptions.map(option=>option.name)).toEqual(f.options);expect(content.options.allowMultipleAnswers).toBe(false);
+      const saved=JSON.parse(decrypt((await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id:f.message.id}})).encryptedPayload!));
+      expect([...Buffer.from(saved.web.secret,'base64')]).toEqual(content.options.messageSecret);
+      return {...f.parent,messageSecret:content.options.messageSecret};
+    });
+    registerWebClient(f.sender.id,client);
+    try{
+      const result=await new WebWhatsAppProvider(f.sender).sendMessage({to:f.conversation.phone,body:'What is your purpose?',poll:{options:f.options},parameters:[],purpose:'WHATSAPP_FOLLOWUP',messageId:f.message.id,followupClaimToken:f.message.claimToken!});
+      expect(result.id).toBe(f.id);expect(client.sendMessage).toHaveBeenCalledOnce();expect(received.guard).toHaveBeenCalled();
+    }finally{registerWebClient(f.sender.id,null);}
+  });
+
+  it('rejects a browser retired during the final poll guard before its network handoff',async()=>{
+    const f=await browserPollFixture(),client=new EventEmitter() as any;
+    client.getState=async()=> 'CONNECTED';client.getContactLidAndPhone=async()=>[];client.pupPage={evaluate:async()=>{}};client.getNumberId=async()=>({_serialized:'919876543211@c.us'});client.sendMessage=vi.fn();
+    registerWebClient(f.sender.id,client);received.guard.mockImplementationOnce(async()=>{registerWebClient(f.sender.id,null);});
+    try{
+      await expect(new WebWhatsAppProvider(f.sender).sendMessage({to:f.conversation.phone,body:'What is your purpose?',poll:{options:f.options},parameters:[],purpose:'WHATSAPP_FOLLOWUP',messageId:f.message.id,followupClaimToken:f.message.claimToken!})).rejects.toMatchObject({code:'DISCONNECTED'});
+      expect(client.sendMessage).not.toHaveBeenCalled();
+    }finally{registerWebClient(f.sender.id,null);}
+  });
+});
 
 describe('live incoming WhatsApp normalization',()=>{
   it('extracts a click-to-WhatsApp inquiry with the contact name, ad context and synchronous arrival time',async()=>{

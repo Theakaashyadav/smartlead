@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, CircleAlert, Eye, ListChecks, MessageCircle, Pause, Play, Plus, RefreshCw, Send, Trash2, Users } from 'lucide-react';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
-import { FOLLOWUP_DEFAULT_COMPLETION, FOLLOWUP_DEFAULT_GREETING, type FollowupConfig, type FollowupConversation, type FollowupConversationDetail, type FollowupRule, type FollowupState } from '@/lib/whatsapp-followup-shared';
+import { FOLLOWUP_DEFAULT_COMPLETION, FOLLOWUP_DEFAULT_GREETING, FOLLOWUP_OPT_OUT_WORDS, type FollowupConfig, type FollowupConversation, type FollowupConversationDetail, type FollowupQuestion, type FollowupRule, type FollowupState } from '@/lib/whatsapp-followup-shared';
 import { isWhatsAppGroup, type WhatsAppContact } from '@/lib/simple-shared';
 import { api, Button, Field, Modal, SearchInput, Select, dateTime } from './ui';
 import { whatsappAccountLabel, type WhatsAppAccount } from './use-whatsapp-connection';
@@ -179,7 +179,7 @@ function useContacts(accountId:string,connected:boolean){
 function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:FollowupRule|null;accounts:WhatsAppAccount[];availableAccounts:WhatsAppAccount[];onClose:()=>void;onSaved:()=>Promise<void>}){
   const [draft,setDraft]=useState<FollowupConfig>(()=>rule?{
     accountId:rule.accountId,name:rule.name,fallbackProject:rule.fallbackProject,greeting:rule.greeting,completionMessage:rule.completionMessage,
-    questions:rule.questions.map(question=>({...question})),sendTiming:rule.sendTiming,recipients:rule.recipients.map(recipient=>({...recipient})),
+    questions:rule.questions.map(question=>({...question,...(question.options?{options:[...question.options]}:{})})),sendTiming:rule.sendTiming,recipients:rule.recipients.map(recipient=>({...recipient})),
     executiveNotificationPhone:rule.executiveNotificationPhone,notificationPhone:rule.notificationPhone,adMappings:rule.adMappings.map(mapping=>({...mapping})),reminderAfterMinutes:rule.reminderAfterMinutes,maxReminders:rule.maxReminders,testMode:rule.testMode??false,
   }:defaultConfig(availableAccounts.length===1?availableAccounts[0].id:''));
   const [step,setStep]=useState(0);
@@ -204,6 +204,22 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
     const questions=[...draft.questions];const target=index+offset;
     if(target<0||target>=questions.length)return;
     [questions[index],questions[target]]=[questions[target],questions[index]];update({questions});
+  }
+  function updateQuestion(id:string,values:Partial<FollowupQuestion>){
+    update({questions:draft.questions.map(question=>question.id===id?{...question,...values}:question)});
+  }
+  function changeAnswerType(id:string,multipleChoice:boolean){
+    update({questions:draft.questions.map(question=>{
+      if(question.id!==id)return question;
+      const next={...question};
+      if(multipleChoice)next.options=['',''];else delete next.options;
+      return next;
+    })});setError('');
+  }
+  function moveOption(question:FollowupQuestion,index:number,offset:number){
+    const options=[...(question.options||[])],target=index+offset;
+    if(target<0||target>=options.length)return;
+    [options[index],options[target]]=[options[target],options[index]];updateQuestion(question.id,{options});
   }
   function toggleRecipient(person:WhatsAppContact){
     const selected=draft.recipients.some(recipient=>recipient.phone===person.phone);
@@ -230,6 +246,16 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
     if(step===1){
       if(!draft.greeting.trim())throw new Error('Write the greeting that new leads should receive.');
       if(!draft.questions.length||draft.questions.some(question=>!question.text.trim()))throw new Error('Write each question before continuing.');
+      draft.questions.forEach((question,index)=>{
+        if(question.text.trim().length>(question.options?255:500))throw new Error(`Question ${index+1} must be ${question.options?255:500} characters or fewer.`);
+        if(question.options){
+          const options=question.options.map(option=>option.trim());
+          if(options.length<2||options.length>12)throw new Error(`Add 2 to 12 options for question ${index+1}.`);
+          if(options.some(option=>!option||option.length>100))throw new Error(`Write each option for question ${index+1} using 1 to 100 characters.`);
+          if(new Set(options.map(option=>option.toLowerCase())).size!==options.length)throw new Error(`Each option for question ${index+1} must be different.`);
+          if(options.some(option=>FOLLOWUP_OPT_OUT_WORDS.includes(option.toLowerCase().replace(/[.!?]+$/,'').trim())))throw new Error(`Replace the stop or opt-out wording in question ${index+1}'s options.`);
+        }
+      });
       if(draft.maxReminders&&(!Number.isInteger(draft.reminderAfterMinutes)||draft.reminderAfterMinutes<5||draft.reminderAfterMinutes>720))throw new Error('Choose a reminder delay from 5 to 720 minutes.');
     }
     if(step===2){
@@ -245,7 +271,7 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
       const executiveNotificationPhone=normalizeDestination(draft.executiveNotificationPhone||'');
       const notificationPhone=normalizeDestination(draft.notificationPhone||'');
       if(draft.recipients.some(recipient=>recipient.phone===executiveNotificationPhone||recipient.phone===notificationPhone))throw new Error('Choose notification destinations separately from the lead recipients.');
-      const config:FollowupConfig={...draft,name:draft.name.trim(),fallbackProject:draft.fallbackProject.trim(),greeting:draft.greeting.trim(),completionMessage:draft.completionMessage.trim(),questions:draft.questions.map(question=>({...question,text:question.text.trim()})),recipients:draft.recipients.map(recipient=>({...recipient,name:recipient.name.trim(),leadCount:Number(recipient.leadCount)})),adMappings:draft.adMappings.map(mapping=>({match:mapping.match.trim(),project:mapping.project.trim()})),executiveNotificationPhone,notificationPhone};
+      const config:FollowupConfig={...draft,name:draft.name.trim(),fallbackProject:draft.fallbackProject.trim(),greeting:draft.greeting.trim(),completionMessage:draft.completionMessage.trim(),questions:draft.questions.map(question=>({...question,text:question.text.trim(),...(question.options?{options:question.options.map(option=>option.trim())}:{})})),recipients:draft.recipients.map(recipient=>({...recipient,name:recipient.name.trim(),leadCount:Number(recipient.leadCount)})),adMappings:draft.adMappings.map(mapping=>({match:mapping.match.trim(),project:mapping.project.trim()})),executiveNotificationPhone,notificationPhone};
       // Test mode has its own action; an older editor must not overwrite another tab's switch.
       if(rule)delete config.testMode;
       setBusy(true);
@@ -267,7 +293,24 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
         <div className="wf-ad-map-list"><h3>Match ads to project names</h3><p className="wf-note">Optional: map an ad ID, ad link, or title to your preferred project name.</p>{draft.adMappings.map((mapping,index)=><div className="wf-ad-map" key={index}><Field label={`Ad match ${index+1}`}><input required maxLength={500} placeholder="Ad ID, link, or title" value={mapping.match} onChange={event=>update({adMappings:draft.adMappings.map((item,i)=>i===index?{...item,match:event.target.value}:item)})}/></Field><Field label={`Project for ad ${index+1}`}><input required maxLength={120} placeholder="Project name" value={mapping.project} onChange={event=>update({adMappings:draft.adMappings.map((item,i)=>i===index?{...item,project:event.target.value}:item)})}/></Field><Button type="button" variant="ghost" aria-label={`Remove ad mapping ${index+1}`} onClick={()=>update({adMappings:draft.adMappings.filter((_,i)=>i!==index)})}><Trash2 size={15}/></Button></div>)}<Button type="button" disabled={draft.adMappings.length>=25} onClick={()=>update({adMappings:[...draft.adMappings,{match:'',project:''}]})}><Plus size={15}/>Add ad mapping</Button></div>
       </>:step===1?<>
         <Field label="Greeting message" hint="Use {name} for the WhatsApp contact name and {project} for the matched project."><textarea required rows={4} maxLength={2000} value={draft.greeting} onChange={event=>update({greeting:event.target.value})}/></Field>
-        <div className="wf-question-list"><h3>Questions, in order</h3><p className="wf-note">The first question follows the greeting. Each next question waits for the lead’s answer.</p>{draft.questions.map((question,index)=><div className="wf-question" key={question.id}><div className="wf-question-top"><strong>Question {index+1}</strong><div className="wf-icon-actions"><Button type="button" variant="ghost" aria-label={`Move question ${index+1} up`} disabled={index===0} onClick={()=>moveQuestion(index,-1)}><ArrowUp size={14}/></Button><Button type="button" variant="ghost" aria-label={`Move question ${index+1} down`} disabled={index===draft.questions.length-1} onClick={()=>moveQuestion(index,1)}><ArrowDown size={14}/></Button><Button type="button" variant="ghost" aria-label={`Remove question ${index+1}`} disabled={draft.questions.length===1} onClick={()=>update({questions:draft.questions.filter(item=>item.id!==question.id)})}><Trash2 size={14}/></Button></div></div><textarea aria-label={`Question ${index+1}`} required maxLength={500} rows={2} placeholder="Write the question you want to ask" value={question.text} onChange={event=>update({questions:draft.questions.map(item=>item.id===question.id?{...item,text:event.target.value}:item)})}/></div>)}<Button type="button" disabled={draft.questions.length>=20} onClick={()=>update({questions:[...draft.questions,{id:crypto.randomUUID(),text:''}]})}><Plus size={15}/>Add question</Button></div>
+        <div className="wf-question-list"><h3>Questions, in order</h3><p className="wf-note">The first question follows the greeting. Each next question waits for the lead’s answer.</p>{draft.questions.map((question,index)=><div className="wf-question" key={question.id}>
+          <div className="wf-question-top"><strong>Question {index+1}</strong><div className="wf-icon-actions"><Button type="button" variant="ghost" aria-label={`Move question ${index+1} up`} disabled={index===0} onClick={()=>moveQuestion(index,-1)}><ArrowUp size={14}/></Button><Button type="button" variant="ghost" aria-label={`Move question ${index+1} down`} disabled={index===draft.questions.length-1} onClick={()=>moveQuestion(index,1)}><ArrowDown size={14}/></Button><Button type="button" variant="ghost" aria-label={`Remove question ${index+1}`} disabled={draft.questions.length===1} onClick={()=>update({questions:draft.questions.filter(item=>item.id!==question.id)})}><Trash2 size={14}/></Button></div></div>
+          <textarea aria-label={`Question ${index+1}`} required maxLength={question.options?255:500} rows={2} placeholder="Write the question you want to ask" value={question.text} onChange={event=>updateQuestion(question.id,{text:event.target.value})}/>
+          <Field label={`Answer type for question ${index+1}`}><Select aria-label={`Answer type for question ${index+1}`} value={question.options?'CHOICE':'TEXT'} onChange={event=>changeAnswerType(question.id,event.target.value==='CHOICE')}><option value="TEXT">Text answer</option><option value="CHOICE">Multiple choice</option></Select></Field>
+          {question.options&&<>
+            <p className="wf-note">Sent as a single-answer WhatsApp poll. The lead taps one option; the first valid answer is saved before the next question. They can also reply with an option’s exact text or number.</p>
+            <div className="wf-options" role="group" aria-label={`Answer options for question ${index+1}`}>
+              <div className="wf-options-heading"><strong>Answer options</strong><small>{question.options.length} / 12 · up to 100 characters each</small></div>
+              {question.options.map((option,optionIndex)=><div className="wf-option" key={optionIndex}>
+                <span className="wf-option-number" aria-hidden="true">{optionIndex+1}</span><input aria-label={`Option ${optionIndex+1} for question ${index+1}`} required maxLength={100} placeholder={`Option ${optionIndex+1}`} value={option} onChange={event=>updateQuestion(question.id,{options:question.options!.map((value,i)=>i===optionIndex?event.target.value:value)})}/>
+                <div className="wf-icon-actions"><Button type="button" variant="ghost" aria-label={`Move option ${optionIndex+1} up for question ${index+1}`} disabled={optionIndex===0} onClick={()=>moveOption(question,optionIndex,-1)}><ArrowUp size={14}/></Button><Button type="button" variant="ghost" aria-label={`Move option ${optionIndex+1} down for question ${index+1}`} disabled={optionIndex===question.options!.length-1} onClick={()=>moveOption(question,optionIndex,1)}><ArrowDown size={14}/></Button><Button type="button" variant="ghost" aria-label={`Remove option ${optionIndex+1} for question ${index+1}`} disabled={question.options!.length<=2} onClick={()=>updateQuestion(question.id,{options:question.options!.filter((_,i)=>i!==optionIndex)})}><Trash2 size={14}/></Button></div>
+              </div>)}
+              <Button type="button" disabled={question.options.length>=12} onClick={()=>updateQuestion(question.id,{options:[...question.options!,'']})}><Plus size={14}/>Add option to question {index+1}</Button>
+              <p className="wf-note">Use distinct answers. STOP and other opt-out phrases are reserved for ending follow-ups.</p>
+            </div>
+            <div className="wf-question-preview" role="group" aria-label={`Question ${index+1} preview`}><strong>WhatsApp poll preview · choose one</strong><p>{question.text.trim()||'Your question'}</p><ol>{question.options.map((option,optionIndex)=><li key={optionIndex}><span aria-hidden="true"/>{option.trim()||`Option ${optionIndex+1}`}</li>)}</ol></div>
+          </>}
+        </div>)}<Button type="button" disabled={draft.questions.length>=20} onClick={()=>update({questions:[...draft.questions,{id:crypto.randomUUID(),text:''}]})}><Plus size={15}/>Add question</Button></div>
         <Field label="Completion reply (optional)"><textarea maxLength={2000} rows={3} placeholder="Message after the final answer" value={draft.completionMessage} onChange={event=>update({completionMessage:event.target.value})}/></Field>
         <h3>When should your team receive the lead?</h3><label className={`wf-choice ${draft.sendTiming==='AFTER_ANSWERS'?'selected':''}`}><input type="radio" name="send-timing" value="AFTER_ANSWERS" checked={draft.sendTiming==='AFTER_ANSWERS'} onChange={()=>update({sendTiming:'AFTER_ANSWERS'})}/><span><strong>After all questions are answered</strong><small>Send the name, project, phone number, and every question with its answer.</small></span></label><label className={`wf-choice ${draft.sendTiming==='IMMEDIATE'?'selected':''}`}><input type="radio" name="send-timing" value="IMMEDIATE" checked={draft.sendTiming==='IMMEDIATE'} onChange={()=>update({sendTiming:'IMMEDIATE'})}/><span><strong>Immediately when the lead arrives</strong><small>Send the name, project, and phone number once. Continue the questions in the lead’s chat and keep answers here.</small></span></label>
         <label className="wf-toggle"><input type="checkbox" checked={draft.maxReminders>0} onChange={event=>update({maxReminders:event.target.checked?1:0})}/><span>Remind the lead if they stop answering</span></label>
@@ -289,7 +332,7 @@ function RuleEditor({rule,accounts,availableAccounts,onClose,onSaved}:{rule:Foll
         <WhatsAppDestinationPicker label="Executive follow-up notification recipient" inputLabel="Executive follow-up notification WhatsApp number" value={draft.executiveNotificationPhone||''} onChange={value=>update({executiveNotificationPhone:value||null})} contacts={contacts.contacts} excluded={draft.recipients.map(recipient=>recipient.phone)} loading={contacts.loading} disabled={busy} onRefresh={()=>void contacts.refresh()}/>
         <WhatsAppDestinationPicker label="Your follow-up notification recipient" inputLabel="Your follow-up notification WhatsApp number" value={draft.notificationPhone||''} onChange={value=>update({notificationPhone:value||null})} contacts={contacts.contacts} excluded={draft.recipients.map(recipient=>recipient.phone)} loading={contacts.loading} disabled={busy} onRefresh={()=>void contacts.refresh()}/>
         <p className="wf-note">Both notifications are optional and follow a successful lead handoff. They use the same WhatsApp account as the greeting and questions.</p>
-        <div className="wf-review"><h3>Review your follow-up</h3><div className="wf-review-row"><span>Sending account</span><strong>{account?whatsappAccountLabel(account):'Not selected'}</strong></div><div className="wf-review-row"><span>Test mode</span><strong>{draft.testMode?'On · any new direct message':'Off · Meta/Instagram ad enquiries'}</strong></div><div className="wf-review-row"><span>New lead name</span><strong>WhatsApp contact name</strong></div><div className="wf-review-row"><span>Questions</span><strong>{draft.questions.length}, in order</strong></div><div className="wf-review-row"><span>Share with the team</span><strong>{draft.sendTiming==='IMMEDIATE'?'Immediately':'After all answers'}</strong></div><div className="wf-review-row"><span>Reminders</span><strong>{draft.maxReminders?`${draft.maxReminders} maximum · ${draft.reminderAfterMinutes} minutes`:'Off'}</strong></div></div>
+        <div className="wf-review"><h3>Review your follow-up</h3><div className="wf-review-row"><span>Sending account</span><strong>{account?whatsappAccountLabel(account):'Not selected'}</strong></div><div className="wf-review-row"><span>Test mode</span><strong>{draft.testMode?'On · any new direct message':'Off · Meta/Instagram ad enquiries'}</strong></div><div className="wf-review-row"><span>New lead name</span><strong>WhatsApp contact name</strong></div><div className="wf-review-row"><span>Questions</span><strong>{draft.questions.length}, in order{draft.questions.some(question=>question.options)?` · ${draft.questions.filter(question=>question.options).length} multiple choice`:''}</strong></div><div className="wf-review-row"><span>Share with the team</span><strong>{draft.sendTiming==='IMMEDIATE'?'Immediately':'After all answers'}</strong></div><div className="wf-review-row"><span>Reminders</span><strong>{draft.maxReminders?`${draft.maxReminders} maximum · ${draft.reminderAfterMinutes} minutes`:'Off'}</strong></div></div>
         <div className="wf-preview"><strong>Lead shared with your recipient</strong><pre>{`Hello, you got a new lead\nProject: ${draft.fallbackProject||'Ad project name'}\nName: WhatsApp contact name\nPhone: Lead’s WhatsApp number${draft.sendTiming==='AFTER_ANSWERS'?draft.questions.map((question,index)=>`\n\n${index+1}. ${question.text}\nLead’s answer`).join(''):''}`}</pre></div>
         {!rule&&<p className="wf-note">Saving creates a paused flow. Review it, then choose Activate follow-up to start replying to new ad enquiries.</p>}
       </>}
@@ -341,7 +384,7 @@ function ConversationDetail({id,onClose,onChanged}:{id:string;onClose:()=>void;o
         {detail.error&&<p role="alert" className="alert error">{detail.error}</p>}
         <h3>Questions and answers</h3><div className="wf-answer-list">{detail.questions.map((question,index)=>{
           const answer=detail.answers.find(answer=>answer.questionId===question.id);
-          return <div key={question.id} className={`wf-answer ${answer?'answered':''}`}><strong>{index+1}. {question.text}</strong>{answer?<><p>{answer.answer}</p><small>{dateTime(answer.answeredAt)}</small></>:<small>{detail.status==='OPTED_OUT'?'Not answered · lead opted out':index===detail.questionIndex&&detail.status!=='COMPLETED'?'Waiting for this answer':'Not asked yet'}</small>}</div>;
+          return <div key={question.id} className={`wf-answer ${answer?'answered':''}`}><strong>{index+1}. {question.text}</strong>{question.options&&<div className="wf-answer-options" role="group" aria-label={`Options offered for question ${index+1}`}><small>Multiple choice · one answer</small><ol>{question.options.map((option,optionIndex)=><li key={optionIndex}>{option}</li>)}</ol></div>}{answer?<><p>{answer.answer}</p><small>{dateTime(answer.answeredAt)}</small></>:<small>{detail.status==='OPTED_OUT'?'Not answered · lead opted out':index===detail.questionIndex&&detail.status!=='COMPLETED'?'Waiting for this answer':'Not asked yet'}</small>}</div>;
         })}</div>
         <div className="wf-detail-actions">{detail.status==='PAUSED'?<Button variant="primary" busy={busy} onClick={()=>void pause(false)}><Play size={15}/>Resume this lead</Button>:['ASKING','WAITING_ANSWER'].includes(detail.status)?<Button busy={busy} onClick={()=>void pause(true)}><Pause size={15}/>Pause this lead</Button>:null}<Button variant="ghost" disabled={busy} onClick={()=>void refresh()}><RefreshCw size={15}/>Refresh lead</Button></div>
         {detail.status==='OPTED_OUT'&&<p role="status" className="alert info">This lead opted out. Automatic replies and reminders are stopped.</p>}

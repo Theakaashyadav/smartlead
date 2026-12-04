@@ -15,9 +15,10 @@ import { SocketWhatsAppProvider } from './whatsapp-socket';
 import { assertMessageSubmission } from './message-submission';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
 import { attachWebIncomingMessages, clearIncomingAdContext } from './whatsapp-incoming';
+import {bindWebFollowupPoll,reserveWebFollowupPoll} from './whatsapp-followup-polls';
 
 export class UncertainDelivery extends Error {}
-export interface SendInput {to:string;body:string;template?:string|null;language?:string;parameters:string[];messageId?:string;followupClaimToken?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'|'WHATSAPP_FOLLOWUP'}
+export interface SendInput {to:string;body:string;poll?:{options:string[]};template?:string|null;language?:string;parameters:string[];messageId?:string;followupClaimToken?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'|'WHATSAPP_FOLLOWUP'}
 export interface WhatsAppProvider {
   connect(options?:{interactive?:boolean;requireActive?:boolean}):Promise<void>;
   disconnect():Promise<void>;
@@ -236,11 +237,16 @@ export class WebWhatsAppProvider implements WhatsAppProvider {
       if(!recipient)throw new AppError(400,'This phone number is not registered on WhatsApp.');
     }
     if(clients.get(this.sender.id)!==c)throw new AppError(409,'WhatsApp is reconnecting; outgoing leads remain queued.','DISCONNECTED');
+    const pollSecret=input.poll?await reserveWebFollowupPoll(input,this.sender.id):undefined;
+    const {Poll}=input.poll?await import('whatsapp-web.js'):{Poll:null};
+    const content=Poll&&input.poll?new Poll(input.body,input.poll.options,{allowMultipleAnswers:false,messageSecret:pollSecret}):input.body;
     await assertMessageSubmission(input,this.sender.id);
+    if(clients.get(this.sender.id)!==c)throw new AppError(409,'WhatsApp is reconnecting; outgoing questions remain queued.','DISCONNECTED');
     try{
-      const message=await c.sendMessage(recipient._serialized,input.body,{sendSeen:false});
+      const message=await c.sendMessage(recipient._serialized,content,{sendSeen:false});
       const id=(message?.id as {_serialized?:string;$1?:string}|undefined)?._serialized||(message?.id as {$1?:string}|undefined)?.$1;
       if(!id)throw new UncertainDelivery('WhatsApp returned no message identifier.');
+      if(input.poll&&!await bindWebFollowupPoll(this.sender.id,input.to,message,()=>clients.get(this.sender.id)===c))throw new UncertainDelivery('The poll submission could not be associated with its saved question.');
       return {id,status:'SUBMITTED' as const};
     }catch{throw new UncertainDelivery('WhatsApp submission outcome is uncertain. Check the linked account before resending.');}
   }

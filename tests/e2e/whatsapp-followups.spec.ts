@@ -128,6 +128,47 @@ test('immediate sharing previews only identity fields and edits do not activate 
   await expect(page.getByRole('button',{name:'Activate follow-up',exact:true})).toBeVisible();
 });
 
+test('validates, reorders, and saves single-answer poll options while keeping text questions compatible',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const f=await workspace(page,{rules:[rule()]});await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();let dialog=page.getByRole('dialog');
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await expect(dialog.getByRole('combobox',{name:'Answer type for question 1',exact:true})).toHaveValue('TEXT');
+  await dialog.getByRole('combobox',{name:'Answer type for question 1',exact:true}).selectOption('CHOICE');
+  await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveAttribute('maxlength','255');
+  await expect(dialog.getByRole('textbox',{name:'Option 1 for question 1',exact:true})).toHaveAttribute('maxlength','100');
+  await expect(dialog.getByRole('button',{name:'Remove option 1 for question 1',exact:true})).toBeDisabled();
+  await expect(dialog).toContainText('Sent as a single-answer WhatsApp poll.');
+  await dialog.getByRole('textbox',{name:'Option 1 for question 1',exact:true}).fill(' Under 50 lakh ');
+  await dialog.getByRole('textbox',{name:'Option 2 for question 1',exact:true}).fill('under 50 LAKH');
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('alert')).toContainText('Each option for question 1 must be different.');
+  await dialog.getByRole('textbox',{name:'Option 2 for question 1',exact:true}).fill('STOP!');
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('alert')).toContainText('Replace the stop or opt-out wording');
+  await dialog.getByRole('textbox',{name:'Option 2 for question 1',exact:true}).fill('50 lakh to 1 crore');
+  await dialog.getByRole('button',{name:'Add option to question 1',exact:true}).click();await dialog.getByRole('textbox',{name:'Option 3 for question 1',exact:true}).fill(' Above 1 crore ');
+  await dialog.getByRole('button',{name:'Move option 3 up for question 1',exact:true}).click();
+  await dialog.getByRole('button',{name:'Move question 1 down',exact:true}).click();
+  await expect(dialog.getByRole('combobox',{name:'Answer type for question 1',exact:true})).toHaveValue('TEXT');
+  await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveAttribute('maxlength','500');
+  await expect(dialog.getByRole('textbox',{name:'Option 2 for question 2',exact:true})).toHaveValue(' Above 1 crore ');
+  const preview=dialog.getByRole('group',{name:'Question 2 preview',exact:true});
+  await expect(preview.getByRole('listitem')).toHaveText(['Under 50 lakh','Above 1 crore','50 lakh to 1 crore']);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await dialog.getByRole('group',{name:'Answer options for question 2',exact:true}).scrollIntoViewIfNeeded();
+  await page.screenshot({path:test.info().outputPath('followup-poll-options-mobile.png'),fullPage:true});
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await expect(dialog).toContainText('1 multiple choice');await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.updated[0].questions).toEqual([{id:'location',text:'Which location do you prefer?'},{id:'budget',text:'What is your budget?',options:['Under 50 lakh','Above 1 crore','50 lakh to 1 crore']}]);
+  expect(f.requests.enabled).toEqual([]);await page.reload();await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();dialog=page.getByRole('dialog');
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await expect(dialog.getByRole('combobox',{name:'Answer type for question 2',exact:true})).toHaveValue('CHOICE');
+  await expect(dialog.getByRole('textbox',{name:'Option 2 for question 2',exact:true})).toHaveValue('Above 1 crore');
+  await dialog.getByRole('button',{name:'Close dialog',exact:true}).click();
+  const lead=conversation('poll-lead','Poll Test','COMPLETED');lead.questions=f.rules[0].questions;lead.answers=[{questionId:'budget',question:'What is your budget?',answer:'Above 1 crore',answeredAt:iso()}];f.leads.push(lead);
+  await page.reload();await page.getByRole('button',{name:/Incoming leads/}).click();await page.getByRole('button',{name:'View lead',exact:true}).click();dialog=page.getByRole('dialog');
+  await expect(dialog.getByRole('group',{name:'Options offered for question 2',exact:true}).getByRole('listitem')).toHaveText(['Under 50 lakh','Above 1 crore','50 lakh to 1 crore']);
+  await expect(dialog.locator('.wf-answer.answered > p')).toHaveText('Above 1 crore');
+});
+
 test('persists Test mode independently of activation and preserves it when editing a flow',async({page})=>{
   await page.setViewportSize({width:390,height:844});const f=await workspace(page,{rules:[rule()]});await page.goto('/whatsapp-followups');
   const card=page.getByRole('article'),toggle=card.getByRole('switch',{name:'Test mode',exact:true});

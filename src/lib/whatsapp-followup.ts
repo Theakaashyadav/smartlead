@@ -15,11 +15,18 @@ type Snapshot=FollowupConfig&{revision:string;ruleName:string;testModeActivatedA
 type Conversation=WhatsAppFollowupConversation;
 type Outgoing=WhatsAppFollowupMessage;
 const json=(value:unknown)=>JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
-const customerKinds=new Set(['GREETING','QUESTION','REMINDER','CLARIFICATION','THANKS']);
+const customerKinds=new Set(['GREETING','QUESTION_PROMPT','QUESTION','REMINDER','CLARIFICATION','THANKS']);
+const indexedCustomerKinds=new Set(['QUESTION_PROMPT','QUESTION','REMINDER','CLARIFICATION']);
 const forwardKinds=new Set(['LEAD','LEAD_PART']);
 const stopped=new Set(['PAUSED','OPTED_OUT']);
 const windowMs=24*60*60000;
-const questionSchema=z.object({id:z.string().trim().min(1).max(100),text:z.string().trim().min(1).max(500)});
+const optOut=(text:string)=>FOLLOWUP_OPT_OUT_WORDS.includes(text.trim().toLowerCase().replace(/[.!?]+$/,'').trim());
+const questionSchema=z.object({id:z.string().trim().min(1).max(100),text:z.string().trim().min(1).max(500),options:z.array(z.string().trim().min(1).max(100)).min(2).max(12).optional()}).superRefine((question,ctx)=>{
+  if(!question.options)return;
+  if(question.text.length>255)ctx.addIssue({code:'custom',path:['text'],message:'Multiple-choice questions can contain up to 255 characters.'});
+  if(new Set(question.options.map(option=>option.toLowerCase())).size!==question.options.length)ctx.addIssue({code:'custom',path:['options'],message:'Use a different label for each answer option.'});
+  if(question.options.some(optOut))ctx.addIssue({code:'custom',path:['options'],message:'Answer options cannot use STOP or another opt-out phrase.'});
+});
 const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000)});
 const configSchema=z.object({
   accountId:z.string().trim().min(1).max(200),name:z.string().trim().min(1).max(100),fallbackProject:z.string().trim().min(1).max(120),
@@ -64,10 +71,31 @@ async function kick(tx:Tx,message:Outgoing){
   if(!job)await tx.job.create({data:{key,type:'WHATSAPP_FOLLOWUP',entityId:message.id,organizationId:message.organizationId}});
   else if(job.status!=='PROCESSING')await tx.job.update({where:{id:job.id},data:{status:'PENDING',runAt:new Date(),error:null,lockedAt:null,lockToken:null,attempts:0}});
 }
-async function queue(tx:Tx,conversation:Conversation,stage:string,kind:string,body:string,recipient=conversation.phone,questionIndex:number|null=null,dependsOnId:string|null=null){
+type PollPayload={kind:'POLL';options:string[]};
+function pollPayload(message:Outgoing):PollPayload|null{
+  if(!message.encryptedPayload)return null;
+  const value=JSON.parse(decrypt(message.encryptedPayload)) as Partial<PollPayload>;
+  return value.kind==='POLL'&&Array.isArray(value.options)&&value.options.every(option=>typeof option==='string')?{kind:'POLL',options:value.options}:null;
+}
+function activityBody(message:Outgoing){
+  const body=decrypt(message.encryptedBody),poll=message.kind==='QUESTION'?pollPayload(message):null;
+  return poll?`${body}\n\n${poll.options.map((option,index)=>`${index+1}. ${option}`).join('\n')}`:body;
+}
+function selectedOption(options:string[],text:string){
+  const value=text.trim();
+  return options.find(option=>option.toLowerCase()===value.toLowerCase())||(/^\d+$/.test(value)?options[Number(value)-1]:undefined);
+}
+async function queue(tx:Tx,conversation:Conversation,stage:string,kind:string,body:string,recipient=conversation.phone,questionIndex:number|null=null,dependsOnId:string|null=null,payload?:PollPayload){
   const id=messageId(conversation.id,stage);
-  const message=await tx.whatsAppFollowupMessage.upsert({where:{id},create:{id,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:conversation.senderId,kind,questionIndex,recipient,encryptedBody:encrypt(body),dependsOnId},update:{}});
+  const message=await tx.whatsAppFollowupMessage.upsert({where:{id},create:{id,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:conversation.senderId,kind,questionIndex,recipient,encryptedBody:encrypt(body),dependsOnId,...(payload?{encryptedPayload:encrypt(JSON.stringify(payload))}:{})},update:{}});
   await kick(tx,message);return message;
+}
+async function queueQuestion(tx:Tx,conversation:Conversation,index:number,dependsOnId:string|null=null){
+  const question=snapshot(conversation.config).questions[index];
+  const body=render(question.text,conversation);
+  let preceding=dependsOnId;
+  if(question.options&&body.length>255)preceding=(await queue(tx,conversation,`question-prompt:${index}`,'QUESTION_PROMPT',body,conversation.phone,index,preceding)).id;
+  return queue(tx,conversation,`question:${index}`,'QUESTION',question.options&&body.length>255?`Question ${index+1}: choose one answer`:body,conversation.phone,index,preceding,question.options?{kind:'POLL',options:question.options}:undefined);
 }
 async function cancelQueued(tx:Tx,conversationId:string,onlyCustomer=false,questionIndex?:number){
   const where={conversationId,status:'QUEUED',...(onlyCustomer?{kind:{in:[...customerKinds]}}:{}),...(questionIndex===undefined?{}:{questionIndex})};
@@ -107,28 +135,30 @@ async function consumeAnswer(tx:Tx,conversation:Conversation){
   const incoming=await tx.whatsAppFollowupIncoming.findFirst({where:{conversationId:conversation.id,questionIndex:conversation.questionIndex,processed:false},orderBy:[{receivedAt:'asc'},{id:'asc'}]});
   if(!incoming)return conversation;
   const text=decrypt(incoming.encryptedBody).trim();
-  if(!text){
+  const config=snapshot(conversation.config),question=config.questions[conversation.questionIndex];
+  if(!question)return conversation;
+  const answer=question.options?selectedOption(question.options,text):text;
+  if(!answer){
     await tx.whatsAppFollowupIncoming.update({where:{id:incoming.id},data:{processed:true}});
-    if(incoming.hasMedia)await queue(tx,conversation,`clarification:${conversation.questionIndex}`,'CLARIFICATION','Please reply in text so I can save your answer to this question.',conversation.phone,conversation.questionIndex);
+    if(question.options||incoming.hasMedia)await queue(tx,conversation,`clarification:${conversation.questionIndex}`,'CLARIFICATION',question.options?`Please select one answer in the question above, or reply with its number.\n${question.options.map((option,index)=>`${index+1}. ${option}`).join('\n')}`:'Please reply in text so I can save your answer to this question.',conversation.phone,conversation.questionIndex);
     return consumeAnswer(tx,conversation);
   }
   await tx.whatsAppFollowupIncoming.updateMany({where:{conversationId:conversation.id,questionIndex:conversation.questionIndex,processed:false},data:{processed:true}});
-  const config=snapshot(conversation.config),question=config.questions[conversation.questionIndex];
-  if(!question)return conversation;
-  const next=[...answers(conversation),{questionId:question.id,question:question.text,answer:text,answeredAt:incoming.timestamp.toISOString()}];
+  const next=[...answers(conversation),{questionId:question.id,question:question.text,answer,answeredAt:incoming.timestamp.toISOString()}];
   const index=conversation.questionIndex+1,complete=index>=config.questions.length;
   await cancelQueued(tx,conversation.id,true,conversation.questionIndex);
   const updated=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{answers:json(next),questionIndex:index,status:complete?'COMPLETED':'ASKING',questionSentAt:null,error:null,version:{increment:1},...(complete?{completedAt:new Date()}: {})}});
   if(complete){
     if(config.completionMessage)await queue(tx,updated,'thanks','THANKS',render(config.completionMessage,updated));
     if(config.sendTiming==='AFTER_ANSWERS')await queueForward(tx,updated);
-  }else await queue(tx,updated,`question:${index}`,'QUESTION',render(config.questions[index].text,updated),updated.phone,index);
+  }else await queueQuestion(tx,updated,index);
   return updated;
 }
 
 export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
   const from=phoneSchema.safeParse(event.from);
   if(event.from.includes('@')||!from.success||!event.messageId||!Number.isFinite(event.timestamp)||event.timestamp>Date.now()+300000)return;
+  if(event.choice&&(typeof event.choice.messageId!=='string'||!event.choice.messageId||typeof event.choice.option!=='string'))return;
   await ensureWhatsAppFollowupStorage();
   const sender=await db.sender.findFirst({where:{id:event.accountId,provider:'WEB',status:{notIn:['DISCONNECTED','DISCONNECTING']}}});
   if(!sender||sender.phone===from.data)return;
@@ -142,10 +172,25 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
     let conversation=await tx.whatsAppFollowupConversation.findFirst({where:{ruleId:rule.id,phone:from.data},orderBy:{startedAt:'desc'}});
     const config=snapshot(rule.config);
+    const stopRequested=optOut(event.body);
+    let choiceAnswer:string|undefined;
+    if(event.choice){
+      // Poll updates never start/restart a conversation. Only the current poll
+      // for this exact account and customer may provide an answer.
+      if(!conversation)return;
+      if(!stopRequested){
+        const question=snapshot(conversation.config).questions[conversation.questionIndex];
+        const poll=await tx.whatsAppFollowupMessage.findFirst({where:{organizationId:conversation.organizationId,senderId:sender.id,conversationId:conversation.id,recipient:from.data,kind:'QUESTION',questionIndex:conversation.questionIndex,providerMessageId:event.choice.messageId,status:{in:['PROCESSING','SUBMITTED','UNCERTAIN']}}});
+        if(!question?.options||!poll)return;
+        const payload=pollPayload(poll);
+        choiceAnswer=question.options.find(option=>option.toLowerCase()===event.choice!.option.trim().toLowerCase());
+        if(!choiceAnswer||!payload?.options.includes(choiceAnswer))return;
+      }
+    }
     const testInquiry=config.testMode&&observed.getTime()>=(config.testModeActivatedAt??rule.activatedAt?.getTime()??0);
     // A finished test can be repeated once every queued send or review is settled.
     // Active, paused, and opted-out conversations always keep their current flow.
-    const repeat=conversation?.status==='COMPLETED'&&(testInquiry
+    const repeat=!event.choice&&conversation?.status==='COMPLETED'&&(testInquiry
       ?observed.getTime()>=Math.max((conversation.completedAt||conversation.lastInboundAt).getTime(),conversation.lastOutboundAt?.getTime()||0)&&!await tx.whatsAppFollowupMessage.findFirst({where:{conversationId:conversation.id,status:{notIn:['SUBMITTED','CANCELLED']}},select:{id:true}})
       :!!event.ad&&event.timestamp-conversation.lastInboundAt.getTime()>=windowMs);
     const creating=!conversation||!!repeat;
@@ -159,20 +204,21 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     let eligible:number|null=null;
     const waiting=conversation.status==='WAITING_ANSWER'||conversation.status==='PAUSED'&&conversation.resumeStatus==='WAITING_ANSWER';
     if(!creating&&waiting&&(!conversation.questionSentAt||observed>=conversation.questionSentAt))eligible=conversation.questionIndex;
-    else if(!creating&&['ASKING','NEEDS_REVIEW'].includes(conversation.status)){
+    else if(!creating&&(['ASKING','NEEDS_REVIEW'].includes(conversation.status)||conversation.status==='PAUSED'&&['ASKING','NEEDS_REVIEW'].includes(conversation.resumeStatus||''))){
       const sending=await tx.whatsAppFollowupMessage.findFirst({where:{conversationId:conversation.id,kind:'QUESTION',questionIndex:conversation.questionIndex,status:{in:['PROCESSING','UNCERTAIN']}}});
       if(sending?.sendStartedAt&&observed>=sending.sendStartedAt)eligible=conversation.questionIndex;
     }
-    await tx.whatsAppFollowupIncoming.create({data:{id:incomingId,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:sender.id,providerMessageId:event.messageId,encryptedBody:encrypt(event.body.slice(0,8000)),hasMedia:event.hasMedia,questionIndex:eligible,processed:creating||eligible===null,timestamp,receivedAt:observed}});
+    if(event.choice&&!stopRequested&&eligible===null)return;
+    await tx.whatsAppFollowupIncoming.create({data:{id:incomingId,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:sender.id,providerMessageId:event.messageId,encryptedBody:encrypt((choiceAnswer??event.body).slice(0,8000)),hasMedia:event.hasMedia,questionIndex:eligible,processed:creating||eligible===null,timestamp,receivedAt:observed}});
     const latest=timestamp>conversation.lastInboundAt?timestamp:conversation.lastInboundAt;
     conversation=await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{lastInboundAt:latest,...(event.name?{name:cleanName(event.name,from.data)}:{})}});
-    if(FOLLOWUP_OPT_OUT_WORDS.includes(event.body.trim().toLowerCase().replace(/[.!?]+$/,'').trim())){
+    if(stopRequested){
       await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{status:'OPTED_OUT',resumeStatus:null,error:null}});await cancelQueued(tx,conversation.id);return;
     }
     if(creating){
       const config=snapshot(conversation.config);
       const greeting=await queue(tx,conversation,'greeting','GREETING',`${render(config.greeting,conversation)}\n\nReply STOP to stop automatic messages.`);
-      await queue(tx,conversation,'question:0','QUESTION',render(config.questions[0].text,conversation),conversation.phone,0,greeting.id);
+      await queueQuestion(tx,conversation,0,greeting.id);
       if(config.sendTiming==='IMMEDIATE')await queueForward(tx,conversation);
     }else if(rule.enabled&&!stopped.has(conversation.status)){
       await consumeAnswer(tx,conversation);
@@ -197,7 +243,7 @@ async function gates(state:NonNullable<Awaited<ReturnType<typeof context>>>){
   if(customerKinds.has(message.kind)){
     if(conversation.status==='NEEDS_REVIEW')throw new AppError(409,'Review the uncertain message before continuing.','PAUSED');
     if(Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'Waiting for a new customer message before continuing this conversation.','PAUSED');
-    if(['QUESTION','REMINDER','CLARIFICATION'].includes(message.kind)&&message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
+    if(indexedCustomerKinds.has(message.kind)&&message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
     if(['REMINDER','CLARIFICATION'].includes(message.kind)&&conversation.status!=='WAITING_ANSWER')throw new AppError(409,'This reminder is no longer needed.','WORK_CANCELLED');
   }
   if(message.dependsOnId&&(await db.whatsAppFollowupMessage.findUnique({where:{id:message.dependsOnId},select:{status:true}}))?.status!=='SUBMITTED')throw new AppError(409,'Waiting for the preceding message to be confirmed.','PAUSED');
@@ -214,7 +260,7 @@ export async function assertFollowupSubmission(id:string,senderId:string,expecte
     if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
     if(customerKinds.has(state.message.kind)){
       if(conversation.status==='NEEDS_REVIEW'||Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'This conversation is waiting for review or a new customer reply.','PAUSED');
-      if(['QUESTION','REMINDER','CLARIFICATION'].includes(state.message.kind)&&state.message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
+      if(indexedCustomerKinds.has(state.message.kind)&&state.message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
       if(['REMINDER','CLARIFICATION'].includes(state.message.kind)&&conversation.status!=='WAITING_ANSWER')throw new AppError(409,'This reminder is no longer needed.','WORK_CANCELLED');
     }
     if((await tx.sender.findFirst({where:{id:senderId,organizationId:state.message.organizationId,provider:'WEB'},select:{status:true}}))?.status!=='CONNECTED')throw new AppError(409,'Reconnect this follow-up’s WhatsApp account.','DISCONNECTED');
@@ -226,7 +272,7 @@ export async function assertFollowupSubmission(id:string,senderId:string,expecte
   });
 }
 async function submitted(tx:Tx,message:Outgoing,providerMessageId:string|null,manual=false){
-  await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'SUBMITTED',providerMessageId,submittedAt:new Date(),claimToken:null,error:null,...(manual?{manualResolution:'SENT'}:{})}});
+  await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'SUBMITTED',providerMessageId:providerMessageId??message.providerMessageId,submittedAt:new Date(),claimToken:null,error:null,...(manual?{manualResolution:'SENT'}:{})}});
   let conversation=await tx.whatsAppFollowupConversation.update({where:{id:message.conversationId},data:{lastOutboundAt:new Date(),version:{increment:1}}});
   if(forwardKinds.has(message.kind)){
     const remaining=await tx.whatsAppFollowupMessage.count({where:{conversationId:conversation.id,kind:{in:[...forwardKinds]},status:{not:'SUBMITTED'}}});
@@ -269,7 +315,8 @@ export async function dispatchFollowupMessage(id:string,organizationId:string,pr
   const message=await db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id}});
   try{
     const provider=providerOverride||whatsappProvider(state.sender);
-    const result=await provider.sendMessage({to:message.recipient,body:decrypt(message.encryptedBody),parameters:[],messageId:id,purpose:'WHATSAPP_FOLLOWUP',followupClaimToken:token});
+    const poll=message.kind==='QUESTION'?pollPayload(message):null;
+    const result=await provider.sendMessage({to:message.recipient,body:decrypt(message.encryptedBody),parameters:[],messageId:id,purpose:'WHATSAPP_FOLLOWUP',followupClaimToken:token,...(poll?{poll:{options:poll.options}}:{})});
     if(!result.id)throw new UncertainDelivery('WhatsApp returned no submission identifier.');
     await transact(async tx=>{
       const current=await tx.whatsAppFollowupMessage.findFirst({where:{id,status:'PROCESSING',claimToken:token}});
@@ -278,7 +325,7 @@ export async function dispatchFollowupMessage(id:string,organizationId:string,pr
   }catch(error){
     if(error instanceof AppError&&['DISCONNECTED','PAUSED','WORK_CANCELLED'].includes(error.code)){
       const current=await context(id,organizationId);
-      const obsolete=!current||current.conversation.status==='OPTED_OUT'||['QUESTION','REMINDER','CLARIFICATION'].includes(message.kind)&&current.conversation.questionIndex!==message.questionIndex;
+      const obsolete=!current||current.conversation.status==='OPTED_OUT'||indexedCustomerKinds.has(message.kind)&&current.conversation.questionIndex!==message.questionIndex;
       await db.whatsAppFollowupMessage.updateMany({where:{id,status:'PROCESSING',claimToken:token},data:{status:obsolete?'CANCELLED':'QUEUED',claimToken:null,error:error.message}});throw error;
     }
     const ambiguous=error instanceof UncertainDelivery||!(error instanceof AppError);
@@ -306,7 +353,9 @@ export async function maintainWhatsAppFollowups(){
     if(reminders.length>=config.maxReminders||reminders.some(m=>['QUEUED','PROCESSING','UNCERTAIN','FAILED'].includes(m.status)))return;
     const last=Math.max(conversation.lastInboundAt.getTime(),conversation.questionSentAt?.getTime()||0,reminders[0]?.submittedAt?.getTime()||0);
     if(Date.now()-last<config.reminderAfterMinutes*60000)return;
-    await queue(tx,conversation,`reminder:${conversation.questionIndex}:${reminders.length}`,'REMINDER',`Just following up about ${conversation.project}.\n${render(config.questions[conversation.questionIndex].text,conversation)}\nReply STOP to stop automatic messages.`,conversation.phone,conversation.questionIndex,messageId(conversation.id,`question:${conversation.questionIndex}`));
+    const question=config.questions[conversation.questionIndex];
+    const options=question.options?`\nSelect an answer in the question above, or reply with its number.\n${question.options.map((option,index)=>`${index+1}. ${option}`).join('\n')}`:'';
+    await queue(tx,conversation,`reminder:${conversation.questionIndex}:${reminders.length}`,'REMINDER',`Just following up about ${conversation.project}.\n${render(question.text,conversation)}${options}\nReply STOP to stop automatic messages.`,conversation.phone,conversation.questionIndex,messageId(conversation.id,`question:${conversation.questionIndex}`));
   });
 }
 
@@ -374,7 +423,7 @@ export async function whatsappFollowupAction(path:string[],method:string,request
   if(path[0]==='conversations'&&path.length===2&&method==='GET'){
     const conversation=await conversationFor(path[1],organizationId);
     const [incoming,outgoing]=await Promise.all([db.whatsAppFollowupIncoming.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{receivedAt:'desc'},take:100}),db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,organizationId},orderBy:{createdAt:'desc'},take:100})]);
-    return {...await publicConversation(conversation),messages:[...incoming.map(m=>({id:m.id,direction:'IN' as const,kind:m.hasMedia&&!decrypt(m.encryptedBody)?'MEDIA':'REPLY',body:decrypt(m.encryptedBody)||'[Media reply received]',status:'RECEIVED',recipient:conversation.phone,createdAt:m.receivedAt.toISOString(),error:null})),...outgoing.map(m=>({id:m.id,direction:'OUT' as const,kind:m.kind,body:decrypt(m.encryptedBody),status:m.status,recipient:m.recipient,createdAt:m.createdAt.toISOString(),error:m.error,manuallyConfirmed:m.manualResolution==='SENT'}))].sort((a,b)=>a.createdAt.localeCompare(b.createdAt))} satisfies FollowupConversationDetail;
+    return {...await publicConversation(conversation),messages:[...incoming.map(m=>({id:m.id,direction:'IN' as const,kind:m.hasMedia&&!decrypt(m.encryptedBody)?'MEDIA':'REPLY',body:decrypt(m.encryptedBody)||'[Media reply received]',status:'RECEIVED',recipient:conversation.phone,createdAt:m.receivedAt.toISOString(),error:null})),...outgoing.map(m=>({id:m.id,direction:'OUT' as const,kind:m.kind,body:activityBody(m),status:m.status,recipient:m.recipient,createdAt:m.createdAt.toISOString(),error:m.error,manuallyConfirmed:m.manualResolution==='SENT'}))].sort((a,b)=>a.createdAt.localeCompare(b.createdAt))} satisfies FollowupConversationDetail;
   }
   if(path[0]==='conversations'&&path[2]==='paused'&&path.length===3&&method==='PUT'){
     const {paused}=z.object({paused:z.boolean()}).parse(await input());
@@ -401,7 +450,9 @@ export async function whatsappFollowupAction(path:string[],method:string,request
       }
       if(resolution==='SENT')await submitted(tx,current,null,true);
       else{
-        const retried=await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'QUEUED',claimToken:null,error:null,manualResolution:'NOT_SENT'}});
+        const poll=pollPayload(current);
+        if(current.kind==='QUESTION')await tx.whatsAppFollowupIncoming.updateMany({where:{conversationId:current.conversationId,questionIndex:current.questionIndex,processed:false},data:{processed:true}});
+        const retried=await tx.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'QUEUED',claimToken:null,providerMessageId:null,error:null,manualResolution:'NOT_SENT',...(poll?{encryptedPayload:encrypt(JSON.stringify(poll))}:{})}});
         if(forwardKinds.has(message.kind))await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{forwardStatus:'QUEUED',error:null}});
         await kick(tx,retried);
       }

@@ -8,10 +8,11 @@ export function ensureWhatsAppFollowupStorage(){
   if(usingSQLite){
     const sqlite=db as unknown as import('@/generated/demo').PrismaClient;
     for(const statement of schema.split(';').map(s=>s.trim()).filter(Boolean))await sqlite.$executeRawUnsafe(statement);
+    await sqlite.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "WhatsAppFollowupMessage_senderId_providerMessageId_idx" ON "WhatsAppFollowupMessage"("senderId","providerMessageId")');
     const columns=await sqlite.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("WhatsAppFollowupMessage")');
-    if(!columns.some(column=>column.name==='sendStartedAt')){
-      try{await sqlite.$executeRawUnsafe('ALTER TABLE "WhatsAppFollowupMessage" ADD COLUMN "sendStartedAt" DATETIME');}
-      catch(error){const latest=await sqlite.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("WhatsAppFollowupMessage")');if(!latest.some(column=>column.name==='sendStartedAt'))throw error;}
+    for(const [name,type] of [['sendStartedAt','DATETIME'],['encryptedPayload','TEXT']] as const)if(!columns.some(column=>column.name===name)){
+      try{await sqlite.$executeRawUnsafe(`ALTER TABLE "WhatsAppFollowupMessage" ADD COLUMN "${name}" ${type}`);}
+      catch(error){const latest=await sqlite.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("WhatsAppFollowupMessage")');if(!latest.some(column=>column.name===name))throw error;}
     }
     return;
   }
@@ -19,6 +20,6 @@ export function ensureWhatsAppFollowupStorage(){
   await database.collection('whatsapp_followup_rules').createIndexes([{key:{senderId:1},unique:true,name:'senderId_unique'},{key:{organizationId:1,createdAt:1}}]);
   await database.collection('whatsapp_followup_conversations').createIndexes([{key:{organizationId:1,startedAt:-1}},{key:{ruleId:1,phone:1,startedAt:-1}},{key:{status:1,updatedAt:1}}]);
   await database.collection('whatsapp_followup_incoming').createIndex({conversationId:1,questionIndex:1,processed:1});
-  await database.collection('whatsapp_followup_messages').createIndexes([{key:{conversationId:1,status:1}},{key:{status:1,processingAt:1}}]);
+  await database.collection('whatsapp_followup_messages').createIndexes([{key:{conversationId:1,status:1}},{key:{status:1,processingAt:1}},{key:{senderId:1,providerMessageId:1}}]);
  })().catch(error=>{ready=undefined;throw error;});
 }

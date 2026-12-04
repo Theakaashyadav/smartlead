@@ -10,6 +10,7 @@ import { isWhatsAppGroup, mergeWhatsAppContact, type WhatsAppContact } from './s
 import { socketAuthState } from './whatsapp-socket-auth';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
 import { UncertainDelivery, type SendInput, type WhatsAppProvider } from './whatsapp';
+import {reserveSocketFollowupPoll,restoredSocketFollowupPoll} from './whatsapp-followup-polls';
 import { redactSessionLogs } from './session-log-redaction';
 import { captureSocketAutomatedAdContext, clearIncomingAdContext, normalizeSocketIncomingMessage, persistIncomingMessage } from './whatsapp-incoming';
 import { assertMessageSubmission } from './message-submission';
@@ -22,7 +23,7 @@ type Session = {
   events: Promise<void>; background: Promise<void>; incoming:Promise<void>; warming?: Promise<void>;
   contactsLoaded: boolean;
   contacts: Map<string, WhatsAppContact>; recipients: Map<string, { jid: string; expiresAt: number }>;
-  recentMessages: Map<string,{body:string;expiresAt:number}>;
+  recentMessages: Map<string,{body:string;content?:import('baileys').WAMessageContent;expiresAt:number}>;
   pendingContacts: Map<string, Partial<Contact>>; contactMappings: Map<string,string>; namesHydrated: boolean; refreshingContacts?: Promise<void>;
   missingContactKeys: Set<string>; requestedContactKeys: Map<string,number>; contactSyncBlocked: boolean;
   contactSyncError: string | null; contactSyncStatus: 'READY' | 'SYNCING' | 'WAITING_PHONE' | 'ERROR';
@@ -346,8 +347,12 @@ async function open(session: Session) {
     connectTimeoutMs: 20000, defaultQueryTimeoutMs: 25000, keepAliveIntervalMs: 15000,
     getMessage: async key => {
       if (session.stopped || !key.id) return;
+      let requestedJid=key.remoteJidAlt||key.remoteJid;
+      if(requestedJid?.endsWith('@lid'))requestedJid=session.contactMappings.get(requestedJid)||await activeSocket.signalRepository.lidMapping.getPNForLID(requestedJid)||requestedJid;
+      const poll=await restoredSocketFollowupPoll(session.id,key.id,requestedJid,[activeSocket.user?.id,activeSocket.user?.lid].filter((jid):jid is string=>!!jid));
+      if(poll)return poll;
       const recent=session.recentMessages.get(key.id);
-      if(recent&&recent.expiresAt>Date.now())return {conversation:recent.body};
+      if(recent&&recent.expiresAt>Date.now())return recent.content?undefined:{conversation:recent.body};
       session.recentMessages.delete(key.id);
       const message = await db.message.findUnique({ where: { providerMessageId: providerId(session.id, key.id) } });
       if (message?.senderId === session.id) return { conversation: decrypt(message.encryptedBody) };
@@ -429,7 +434,7 @@ async function open(session: Session) {
       await adContexts;
       for(const message of event.messages){
         if(!active())return;
-        const incoming=await normalizeSocketIncomingMessage(session.id,message,{receivedAt,contactName:phone=>session.contacts.get(phone)?.name,resolvePhone});
+        const incoming=await normalizeSocketIncomingMessage(session.id,message,{receivedAt,contactName:phone=>session.contacts.get(phone)?.name,resolvePhone,ownJids:[socket!.user?.id,socket!.user?.lid].filter((jid):jid is string=>!!jid)});
         if(incoming)try{await persistIncomingMessage(incoming,active);}catch{console.error(JSON.stringify({event:'whatsapp_incoming_capture_failed',transport:'socket'}));}
       }
     }).catch(()=>{console.error(JSON.stringify({event:'whatsapp_incoming_capture_failed',transport:'socket'}));});
@@ -608,7 +613,8 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     if (!session.connected || session.socket !== socket) throw new AppError(409, 'WhatsApp is reconnecting; leads remain queued.', 'DISCONNECTED');
     const { generateMessageIDV2 } = await import('baileys');
     const messageId = generateMessageIDV2(socket.user?.id);
-    if (input.messageId) {
+    const preparedPoll=input.poll?await reserveSocketFollowupPoll(input,this.sender.id,providerId(this.sender.id,messageId),recipient.jid,[socket.user?.id,socket.user?.lid].filter((jid):jid is string=>!!jid),socket.waUploadToServer):undefined;
+    if (input.messageId&&!preparedPoll) {
       const claimed = input.purpose==='WHATSAPP_FOLLOWUP'
         ? await db.whatsAppFollowupMessage.updateMany({where:{id:input.messageId,senderId:this.sender.id,status:'PROCESSING',...(input.followupClaimToken!==undefined?{claimToken:input.followupClaimToken}:{})},data:{providerMessageId:providerId(this.sender.id,messageId)}})
         : input.purpose==='EXECUTIVE_LEAD_SENT_NOTIFICATION'
@@ -619,13 +625,14 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
       if (!claimed.count) throw new AppError(409, 'This message was cancelled or is no longer processing.', 'WORK_CANCELLED');
     }
     await assertMessageSubmission(input,this.sender.id);
+    if(session.stopped||!session.connected||sessions.get(this.sender.id)!==session||session.socket!==socket)throw new AppError(409,'WhatsApp is reconnecting; outgoing questions remain queued.','DISCONNECTED');
     try {
       // WhatsApp can request a short protocol retry after the processing row is
       // removed. Keep its body in bounded RAM only, never in lasting storage.
       for(const [id,recent] of session.recentMessages)if(recent.expiresAt<=Date.now())session.recentMessages.delete(id);
-      session.recentMessages.set(messageId,{body:input.body,expiresAt:Date.now()+10*60000});
+      session.recentMessages.set(messageId,{body:input.body,...(preparedPoll?{content:preparedPoll.content}:{}),expiresAt:Date.now()+10*60000});
       while(session.recentMessages.size>500)session.recentMessages.delete(session.recentMessages.keys().next().value!);
-      const message = await socket.sendMessage(recipient.jid, { text: input.body, linkPreview: null }, { messageId });
+      const message = await socket.sendMessage(recipient.jid, preparedPoll?{poll:preparedPoll.poll}:{ text: input.body, linkPreview: null }, { messageId });
       if (message?.key.id !== messageId) throw new Error('Missing submission identifier');
       return { id: providerId(this.sender.id, messageId), status: 'SUBMITTED' as const };
     } catch {

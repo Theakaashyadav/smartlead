@@ -1,5 +1,7 @@
 import { phoneSchema } from './validation';
 import type { IncomingWhatsAppMessage } from './whatsapp-followup-shared';
+import {hash} from './security';
+import {bindWebFollowupPoll,decodeSocketFollowupPollVote,selectedWebFollowupPollOption} from './whatsapp-followup-polls';
 
 type RecordValue=Record<string,unknown>;
 type IncomingOptions={
@@ -7,6 +9,7 @@ type IncomingOptions={
   resolvePhone?:(jid:string)=>Promise<string|null|undefined>;
   contactName?:(phone:string)=>string|undefined;
   isActive?:()=>boolean;
+  ownJids?:string[];
 };
 const object=(value:unknown):RecordValue=>value&&typeof value==='object'&&!Array.isArray(value)?value as RecordValue:{};
 const text=(value:unknown,limit=8000)=>typeof value==='string'?value.replace(/\u0000/g,'').trim().slice(0,limit):'';
@@ -131,10 +134,10 @@ function contentAd(content:RecordValue,depth=0,automatedBody?:string):IncomingWh
   return undefined;
 }
 
-function unwrap(value:unknown):RecordValue|null{
+function unwrap(value:unknown,allowPoll=false):RecordValue|null{
   let content=object(value);
   for(let depth=0;depth<5;depth++){
-    if(content.editedMessage||content.protocolMessage||content.reactionMessage||content.senderKeyDistributionMessage||content.pollUpdateMessage||content.keepInChatMessage||content.groupStatusMessage||content.groupStatusMessageV2)return null;
+    if(content.editedMessage||content.protocolMessage||content.reactionMessage||content.senderKeyDistributionMessage||content.pollUpdateMessage&&!allowPoll||content.keepInChatMessage||content.groupStatusMessage||content.groupStatusMessageV2)return null;
     const wrapped=content.ephemeralMessage||content.viewOnceMessage||content.viewOnceMessageV2||content.viewOnceMessageV2Extension||content.documentWithCaptionMessage;
     if(!wrapped)return content;
     content=object(object(wrapped).message);
@@ -167,13 +170,22 @@ export async function normalizeSocketIncomingMessage(accountId:string,value:unkn
   if(key.fromMe||message.broadcast||message.multicast||message.ignore||message.isGroupHistoryMessage||message.messageStubType||!/^\d+(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid)$/.test(remote))return null;
   const messageId=identifier(key.id),sentAt=timestamp(message.messageTimestamp);
   if(!messageId||!sentAt)return null;
-  const content=unwrap(message.message);
+  const content=unwrap(message.message,true);
   if(!content)return null;
+  const poll=object(content.pollUpdateMessage),isPoll=!!content.pollUpdateMessage;
   const body=messageBody(content),hasMedia=mediaKeys.some(key=>!!content[key]);
-  if(!body&&!hasMedia)return null;
+  if(!body&&!hasMedia&&!isPoll)return null;
   let from=incomingPhoneFromJid(remote)||incomingPhoneFromJid(key.remoteJidAlt);
   if(!from&&remote.endsWith('@lid')&&options.resolvePhone)from=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!from)return null;
+  if(isPoll){
+    const parent=object(poll.pollCreationMessageKey),vote=object(poll.vote),parentId=identifier(parent.id);
+    if(parent.fromMe!==true||!parentId||!(vote.encPayload instanceof Uint8Array)||!(vote.encIv instanceof Uint8Array)||vote.encPayload.length<16||vote.encIv.length!==12)return null;
+    const providerMessageId=`socket:${accountId}:${parentId}`;
+    const selected=await decodeSocketFollowupPollVote(accountId,providerMessageId,from,{encPayload:vote.encPayload,encIv:vote.encIv},[remote,text(key.remoteJidAlt,200),`${from.slice(1)}@s.whatsapp.net`],options.ownJids||[]);
+    if(!selected||options.isActive&&!options.isActive())return null;
+    return {accountId,messageId,from,name:displayName(from,options.contactName?.(from),message.pushName),body:selected,timestamp:timestamp(poll.senderTimestampMs)||sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia:false,choice:{messageId:providerMessageId,option:selected}};
+  }
   const explicitAd=contentAd(content);
   if(explicitAd)rememberAd(accountId,from,explicitAd,sentAt,options.receivedAt??Date.now());
   const ad=explicitAd||cachedAd(accountId,from);
@@ -235,11 +247,37 @@ export async function captureWebAutomatedAdContext(accountId:string,value:unknow
   return rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
 }
 
+export async function captureWebFollowupPoll(accountId:string,value:unknown,options:IncomingOptions={}):Promise<boolean>{
+  const message=object(value),id=object(message.id),raw=object(message.rawData||message._data);
+  if(message.type!=='poll_creation'||!(message.fromMe||id.fromMe)||raw.isNewMsg===false||options.isActive&&!options.isActive())return false;
+  const remote=text(message.to||id.remote,200);
+  let phone=incomingPhoneFromJid(remote);
+  if(!phone&&remote.endsWith('@lid')&&options.resolvePhone)phone=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
+  return !!phone&&!!await bindWebFollowupPoll(accountId,phone,value,options.isActive);
+}
+
+export async function normalizeWebPollVote(accountId:string,value:unknown,options:IncomingOptions={}):Promise<IncomingWhatsAppMessage|null>{
+  const vote=object(value),parent=object(vote.parentMessage),parentKey=object(vote.parentMsgKey);
+  const id=object(parent.id),raw=object(parent.rawData||parent._data);
+  const voter=typeof vote.voter==='string'?vote.voter:text(object(vote.voter)._serialized,200);
+  const sentAt=timestamp(vote.interractedAtTs);
+  if(!sentAt||!/^\d+(?::\d+)?@(?:c\.us|s\.whatsapp\.net|lid)$/.test(voter)||raw.isGroupMsg||options.isActive&&!options.isActive())return null;
+  const remote=text(parent.to||id.remote||parentKey.remote,200);
+  if(remote&&!/^\d+(?::\d+)?@(?:c\.us|s\.whatsapp\.net|lid)$/.test(remote))return null;
+  const resolve=async(jid:string)=>incomingPhoneFromJid(jid)||(jid.endsWith('@lid')&&options.resolvePhone?incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(jid))):null);
+  const from=await resolve(voter),peer=remote?await resolve(remote):null;
+  if(!from||peer&&peer!==from)return null;
+  const parentMessage={...parent,id:Object.keys(id).length?id:parentKey};
+  const choice=await selectedWebFollowupPollOption(accountId,from,parentMessage,vote.selectedOptions,options.isActive);
+  if(!choice||options.isActive&&!options.isActive())return null;
+  return {accountId,messageId:`poll-vote:${hash(`${choice.messageId}:${from}:${sentAt}:${choice.option}`)}`,from,name:null,body:choice.option,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia:false,choice};
+}
+
 // Resolve the workflow lazily: it uses whatsappProvider for its durable outbox,
 // while these event handlers are installed by the same provider modules.
 export async function persistIncomingMessage(event:IncomingWhatsAppMessage,isActive:()=>boolean){
   if(!isActive())return;
-  event=await associateIncomingAd(event);
+  if(!event.choice)event=await associateIncomingAd(event);
   if(!isActive())return;
   const {receiveFollowupMessage}=await import('./whatsapp-followup');
   // The workflow deduplicates the original stanza ID. A lost database response
@@ -259,6 +297,7 @@ export function attachWebIncomingMessages(accountId:string,client:import('whatsa
   client.on('message_create',message=>{
     const receivedAt=Date.now();
     if(!isActive())return;
+    if(message.type==='poll_creation')incoming=incoming.then(async()=>{if(isActive())await captureWebFollowupPoll(accountId,message,{receivedAt,resolvePhone,isActive});}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_poll_capture_failed',transport:'browser'}));});
     void captureWebAutomatedAdContext(accountId,message,{receivedAt,resolvePhone,isActive}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'browser'}));});
   });
   client.on('message',message=>{
@@ -268,5 +307,13 @@ export function attachWebIncomingMessages(accountId:string,client:import('whatsa
       const event=await normalizeWebIncomingMessage(accountId,message,{receivedAt,resolvePhone});
       if(event)await persistIncomingMessage(event,isActive);
     }).catch(()=>{console.error(JSON.stringify({event:'whatsapp_incoming_capture_failed',transport:'browser'}));});
+  });
+  client.on('vote_update',vote=>{
+    const receivedAt=Date.now();
+    incoming=incoming.then(async()=>{
+      if(!isActive())return;
+      const event=await normalizeWebPollVote(accountId,vote,{receivedAt,resolvePhone,isActive});
+      if(event)await persistIncomingMessage(event,isActive);
+    }).catch(()=>{console.error(JSON.stringify({event:'whatsapp_poll_capture_failed',transport:'browser'}));});
   });
 }

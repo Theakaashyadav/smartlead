@@ -480,6 +480,7 @@ model WhatsAppFollowupMessage {
   questionIndex Int?
   recipient String
   encryptedBody String
+  encryptedPayload String?
   dependsOnId String?
   status String @default("QUEUED")
   attemptCount Int @default(0)
@@ -494,5 +495,6 @@ model WhatsAppFollowupMessage {
   updatedAt DateTime @updatedAt
   @@index([conversationId, status])
   @@index([status, processingAt])
+  @@index([senderId, providerMessageId])
   @@map("whatsapp_followup_messages")
 }
