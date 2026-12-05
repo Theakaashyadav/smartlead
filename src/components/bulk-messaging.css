@@ -37,7 +37,8 @@
 .bm-error { margin: 0; color: #b85a68; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
 .bm-card-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 14px; border-top: 1px solid #edf1f5; }
 .bm-card-footer > small { color: #8b98a8; font-size: 10px; line-height: 1.8; overflow-wrap: anywhere; }
-.bm-card-footer > .btn { min-height: 36px; font-size: 11px; padding: 8px 11px; }
+.bm-card-actions { display: flex; flex-wrap: wrap; gap: 9px; }
+.bm-card-actions > .btn { min-height: 36px; font-size: 11px; padding: 8px 11px; }
 .bm-steps { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 17px; border-bottom: 1px solid #e7edf3; }
 .bm-steps > span { display: inline-flex; align-items: center; gap: 6px; color: #95a2af; font-size: 10px; }
 .bm-steps b { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #f0f4f7; font-size: 10px; }

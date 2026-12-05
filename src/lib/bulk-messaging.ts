@@ -130,6 +130,23 @@ export async function bulkMessagingAction(path:string[],method:string,request:Re
   if(path.length===2&&path[1]==='status'&&method==='PUT'){
     const input=z.object({status:z.enum(['RUNNING','PAUSED','CANCELLED']),consent:z.boolean().optional()}).strict().parse(await request.json());
     const campaign=await campaignFor(path[0],organizationId);
+    if(input.status==='PAUSED'){
+      // Pause only needs to fence the campaign. The sender control can be held
+      // by another worker during a submission, and must keep its active claim
+      // and cooldown. Claiming and final handoff both write the campaign in
+      // their transaction, so an earlier RUNNING snapshot cannot send through
+      // this atomic status change.
+      const changed=await db.whatsAppBulkCampaign.updateMany({where:{id:campaign.id,organizationId,status:{notIn:['COMPLETED','CANCELLED']}},data:{status:'PAUSED',version:{increment:1}}});
+      if(!changed.count){
+        const current=await campaignFor(campaign.id,organizationId);
+        throw new AppError(409,current.status==='COMPLETED'?'This campaign has already completed.':'This campaign was cancelled.');
+      }
+      try{await db.auditLog.create({data:{userId:user.id,action:'PAUSED_WHATSAPP_BULK_CAMPAIGN',entityType:'whatsapp-bulk',entityId:campaign.id}});}catch(error){
+        const code=(error as {code?:unknown})?.code;
+        console.error(JSON.stringify({event:'bulk_campaign_audit_failed',code:typeof code==='string'&&/^P\d{4}$/.test(code)?code:'UNKNOWN'}));
+      }
+      wakeWhatsAppWorker();return detail(campaign.id,organizationId);
+    }
     if(input.status==='RUNNING')await requireWhatsAppWorker();
     await transact(async tx=>{
       const control=await lockAccount(tx,campaign.senderId);
@@ -254,6 +271,11 @@ async function releaseUnsent(message:Message,error:AppError){
 }
 async function processCampaign(id:string,providerOverride?:WhatsAppProvider){
   const initial=await db.whatsAppBulkCampaign.findUnique({where:{id},select:fields});if(!initial)return;
+  if(initial.status!=='RUNNING'||!initial.consent)return;
+  // Advisory reads avoid rewriting the account lock on every idle worker tick.
+  // Every decision is checked again inside the claim transaction below.
+  const waiting=(await db.setting.findUnique({where:{key:accountKey(initial.senderId)},select:{value:true}}))?.value as AccountControl|null;
+  if(waiting?.activeMessageId||Date.now()<(waiting?.nextSendAt||0))return;
   const claimed=await transact(async tx=>{
     const control=await lockAccount(tx,initial.senderId);
     const campaign=await tx.whatsAppBulkCampaign.findFirst({where:{id,status:'RUNNING',consent:true},select:fields});

@@ -14,14 +14,15 @@ function campaign(status:BulkCampaignDetail['status']='DRAFT',statuses:BulkMessa
   return {id:'bulk-saved',name:'Weekend offer',accountId:accounts[0].id,status,recipientCount:recipients.length,counts:grouped,attachment:null,nextSendAt:status==='RUNNING'?new Date(Date.now()+90000).toISOString():null,createdAt:iso(),startedAt:status==='DRAFT'?null:iso(),finishedAt:null,error:null,body:'Hello! Ask us about our weekend stay offer.',recipients};
 }
 type Config={requestId:string;name:string;accountId:string;recipients:BulkRecipient[];body:string;consent:boolean};
-async function workspace(page:Page,options:{campaigns?:BulkCampaignDetail[];connected?:boolean;workerRunning?:boolean;failFirstStart?:boolean;holdDetail?:(route:Route,detail:BulkCampaignDetail,read:number)=>Promise<boolean>}={}){
+async function workspace(page:Page,options:{campaigns?:BulkCampaignDetail[];connected?:boolean;workerRunning?:boolean;failFirstStart?:boolean;pauseError?:string;deleteError?:string;beforeDelete?:()=>Promise<void>;holdDetail?:(route:Route,detail:BulkCampaignDetail,read:number)=>Promise<boolean>}={}){
   const saved=options.campaigns||[],senderAccounts=accounts.map(account=>({...account,status:options.connected===false?'DISCONNECTED':'CONNECTED'}));
-  const requests={created:[] as Config[],multipart:[] as string[],status:[] as {id:string;status:string;consent?:boolean}[],resolved:[] as {id:string;resolution:string}[],retry:[] as string[],deleted:[] as string[]};
+  const requests={created:[] as Config[],multipart:[] as string[],status:[] as {id:string;status:string;consent?:boolean}[],resolved:[] as {id:string;resolution:string}[],retry:[] as string[],deleted:[] as string[],mutations:[] as string[]};
   let failedStart=false,detailReads=0;
   await page.route('**/api/simple/state',route=>route.fulfill({json:{data:{user:{name:'Bulk UI Admin',email:'bulk-ui@example.test'},organization:{id:'bulk-ui',name:'Bulk UI workspace'},workerRunning:options.workerRunning!==false,workerMessage:options.workerRunning===false?'The sending service is offline.':null,whatsappLoginMode:'qr',account:senderAccounts[0],accounts:senderAccounts,sheets:[]}}}));
   await page.route(/\/api\/simple\/bulk-messaging(?:\/[^?]*)?(?:\?.*)?$/,async route=>{
     const request=route.request(),method=request.method(),path=new URL(request.url()).pathname.slice('/api/simple/bulk-messaging'.length).split('/').filter(Boolean);
     const respond=(data:unknown)=>route.fulfill({json:{data}});
+    if(method!=='GET')requests.mutations.push(`${method} ${path.join('/')}`);
     if(!path.length&&method==='GET')return respond({campaigns:saved});
     if(!path.length&&method==='POST'){
       const multipart=request.postDataBuffer()!.toString('utf8'),part=multipart.match(/name="config"\r\n\r\n([\s\S]*?)\r\n--/);
@@ -41,6 +42,7 @@ async function workspace(page:Page,options:{campaigns?:BulkCampaignDetail[];conn
     if(current&&path.length===1&&method==='GET'){detailReads++;if(await options.holdDetail?.(route,structuredClone(current),detailReads))return;return respond(current);}
     if(current&&path[1]==='status'&&method==='PUT'){
       const value=request.postDataJSON() as {status:BulkCampaignDetail['status'];consent?:boolean};requests.status.push({id:current.id,...value});
+      if(value.status==='PAUSED'&&options.pauseError)return route.fulfill({status:500,json:{error:{message:options.pauseError}}});
       if(value.status==='RUNNING'&&options.failFirstStart&&!failedStart){failedStart=true;return route.fulfill({status:409,json:{error:{message:'The selected account is reconnecting. Retry when it is ready.'}}});}
       current.status=value.status;current.nextSendAt=value.status==='RUNNING'?new Date(Date.now()+90000).toISOString():null;
       if(value.status==='CANCELLED'){current.recipients.forEach(recipient=>{if(recipient.status==='PENDING'){current.counts.PENDING--;current.counts.CANCELLED++;recipient.status='CANCELLED';}});}
@@ -49,7 +51,12 @@ async function workspace(page:Page,options:{campaigns?:BulkCampaignDetail[];conn
     if(current&&path[1]==='retry-failed'&&method==='POST'){
       requests.retry.push(current.id);current.recipients.forEach(recipient=>{if(recipient.status==='FAILED'){current.counts.FAILED--;current.counts.PENDING++;recipient.status='PENDING';recipient.error=null;}});current.status='PAUSED';return respond(current);
     }
-    if(current&&path.length===1&&method==='DELETE'){requests.deleted.push(current.id);saved.splice(saved.indexOf(current),1);return respond({deleted:true});}
+    if(current&&path.length===1&&method==='DELETE'){
+      requests.deleted.push(current.id);await options.beforeDelete?.();
+      if(options.deleteError)return route.fulfill({status:500,json:{error:{message:options.deleteError}}});
+      if(current.status==='RUNNING'||current.counts.PROCESSING||current.counts.UNCERTAIN)return route.fulfill({status:409,json:{error:{message:'Pause sending and resolve uncertain messages before deleting this campaign.'}}});
+      saved.splice(saved.indexOf(current),1);return respond({deleted:true});
+    }
     return route.fulfill({status:404,json:{error:{message:'Unexpected bulk messaging test request'}}});
   });
   const login=await page.request.post('/api/auth/login',{data:{phone:'9876543210',pin:'2468'}});expect(login.ok()).toBe(true);
@@ -105,7 +112,8 @@ test('pauses, resumes, confirms cancellation and exports escaped results without
 
 test('requires an explicit outcome for uncertain sends before retrying or deleting',async({page})=>{
   const fixture=await workspace(page,{campaigns:[campaign('NEEDS_REVIEW',['UNCERTAIN','FAILED'])]});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'View campaign',exact:true}).click();const dialog=page.getByRole('dialog');
-  await expect(dialog).toContainText('will not be resent automatically');await expect(dialog.getByRole('button',{name:'Delete campaign',exact:true})).toHaveCount(0);await expect(dialog.getByRole('button',{name:'Retry failed recipients',exact:true})).toHaveCount(0);
+  await expect(dialog).toContainText('will not be resent automatically');await expect(dialog.getByRole('button',{name:'Delete campaign',exact:true})).toBeVisible();await expect(dialog.getByRole('button',{name:'Retry failed recipients',exact:true})).toHaveCount(0);
+  await dialog.getByRole('button',{name:'Delete campaign',exact:true}).click();await expect(dialog.getByRole('group',{name:'Confirm campaign deletion',exact:true})).toContainText('Review the uncertain message outcomes');await expect(dialog.getByRole('button',{name:'Delete campaign permanently',exact:true})).toHaveCount(0);expect(fixture.requests.deleted).toHaveLength(0);await dialog.getByRole('button',{name:'Review uncertain messages',exact:true}).click();await expect(dialog.getByRole('combobox',{name:'Filter campaign recipients by status',exact:true})).toHaveValue('UNCERTAIN');
   await dialog.getByRole('button',{name:'Confirm already sent',exact:true}).click();expect(fixture.requests.resolved).toHaveLength(0);await expect(dialog.getByRole('group',{name:'Confirm uncertain message outcome',exact:true})).toContainText('without sending again');await dialog.getByRole('button',{name:'Mark as already sent',exact:true}).click();expect(fixture.requests.resolved).toEqual([{id:'bulk-message-0',resolution:'SENT'}]);
   await dialog.getByRole('button',{name:'Retry failed recipients',exact:true}).click();expect(fixture.requests.retry).toHaveLength(0);await dialog.getByRole('button',{name:'Confirm retry failed',exact:true}).click();expect(fixture.requests.retry).toEqual(['bulk-saved']);expect(fixture.saved[0].counts.SUBMITTED).toBe(1);expect(fixture.saved[0].counts.PENDING).toBe(1);
   await dialog.getByRole('button',{name:'Delete campaign',exact:true}).click();expect(fixture.requests.deleted).toHaveLength(0);await dialog.getByRole('button',{name:'Delete campaign permanently',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0);expect(fixture.requests.deleted).toEqual(['bulk-saved']);
@@ -116,7 +124,7 @@ test('queues an uncertain recipient only after confirming it was not sent',async
 });
 
 test('reviews a cancelled uncertain send without offering to resend it or retry failed recipients',async({page})=>{
-  const fixture=await workspace(page,{campaigns:[campaign('CANCELLED',['UNCERTAIN','FAILED'])]});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'View campaign',exact:true}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByRole('button',{name:'Retry failed recipients',exact:true})).toHaveCount(0);await expect(dialog.getByRole('button',{name:'Delete campaign',exact:true})).toHaveCount(0);
+  const fixture=await workspace(page,{campaigns:[campaign('CANCELLED',['UNCERTAIN','FAILED'])]});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'View campaign',exact:true}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByRole('button',{name:'Retry failed recipients',exact:true})).toHaveCount(0);await expect(dialog.getByRole('button',{name:'Delete campaign',exact:true})).toBeVisible();
   await dialog.getByRole('button',{name:'Confirm not sent',exact:true}).click();expect(fixture.requests.resolved).toHaveLength(0);await expect(dialog.getByRole('group',{name:'Confirm uncertain message outcome',exact:true})).toContainText('campaign stays cancelled');await dialog.getByRole('button',{name:'Mark as not sent',exact:true}).click();expect(fixture.requests.resolved).toEqual([{id:'bulk-message-0',resolution:'NOT_SENT'}]);expect(fixture.saved[0].status).toBe('CANCELLED');expect(fixture.saved[0].counts.CANCELLED).toBe(1);expect(fixture.saved[0].counts.PENDING).toBe(0);await expect(dialog.getByRole('button',{name:'Resume sending',exact:true})).toHaveCount(0);await expect(dialog.getByRole('button',{name:'Retry failed recipients',exact:true})).toHaveCount(0);
 });
 
@@ -128,4 +136,29 @@ test('keeps a pause response when an older polling response arrives later',async
   await page.goto('/bulk-messaging');await page.getByRole('button',{name:'View campaign',exact:true}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByRole('button',{name:'Pause sending',exact:true})).toBeVisible();
   armed=true;await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await expect.poll(()=>!!release).toBe(true);
   await dialog.getByRole('button',{name:'Pause sending',exact:true}).click();await expect(dialog.getByRole('button',{name:'Resume sending',exact:true})).toBeVisible();await release!();await expect(dialog.getByRole('button',{name:'Resume sending',exact:true})).toBeVisible();await expect(dialog.locator('.bm-detail-heading .bm-status')).toHaveText('Paused');
+});
+
+test('exposes deletion on a running campaign card and pauses before confirmed deletion',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const fixture=await workspace(page,{campaigns:[campaign('RUNNING')]});await page.goto('/bulk-messaging');
+  await page.getByRole('button',{name:'Delete campaign: Weekend offer',exact:true}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByRole('group',{name:'Confirm campaign deletion',exact:true})).toContainText('Sending will be paused first');expect(fixture.requests.mutations).toHaveLength(0);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await dialog.getByRole('button',{name:'Pause and delete campaign',exact:true}).scrollIntoViewIfNeeded();await page.screenshot({path:'data/bulk-delete-mobile.png'});
+  await dialog.getByRole('button',{name:'Pause and delete campaign',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0);expect(fixture.requests.mutations).toEqual(['PUT bulk-saved/status','DELETE bulk-saved']);await expect(page.getByRole('button',{name:'Delete campaign: Weekend offer',exact:true})).toHaveCount(0);
+});
+
+test('keeps deletion available and reviewable when pausing the running campaign fails',async({page})=>{
+  const fixture=await workspace(page,{campaigns:[campaign('RUNNING')],pauseError:'Operation failed. Please check the server configuration.'});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'Delete campaign: Weekend offer',exact:true}).click();const dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Pause and delete campaign',exact:true}).click();
+  await expect(dialog.getByRole('alert')).toContainText('server configuration');expect(fixture.requests.status).toEqual([{id:'bulk-saved',status:'PAUSED'}]);expect(fixture.requests.deleted).toHaveLength(0);await expect(dialog.getByRole('button',{name:'Pause and delete campaign',exact:true})).toBeEnabled();await expect(dialog.getByRole('button',{name:'Delete campaign',exact:true})).toBeVisible();
+  const refreshed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/simple/bulk-messaging/bulk-saved'&&response.request().method()==='GET');await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await refreshed;await expect(dialog.getByRole('alert')).toContainText('server configuration');expect(fixture.requests.deleted).toHaveLength(0);
+});
+
+test('pauses an in-flight campaign and waits for its message result before allowing deletion',async({page})=>{
+  const current=campaign('RUNNING',['PROCESSING','PENDING']),fixture=await workspace(page,{campaigns:[current]});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'Delete campaign: Weekend offer',exact:true}).click();const dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Pause and delete campaign',exact:true}).click();
+  await expect(dialog.getByRole('group',{name:'Confirm campaign deletion',exact:true})).toContainText('Wait for the current message to finish');await expect(dialog.getByRole('button',{name:'Delete campaign permanently',exact:true})).toBeDisabled();expect(fixture.requests.deleted).toHaveLength(0);
+  current.counts.PROCESSING=0;current.counts.SUBMITTED=1;current.recipients[0].status='SUBMITTED';current.recipients[0].submittedAt=iso();await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await expect(dialog.getByRole('button',{name:'Delete campaign permanently',exact:true})).toBeEnabled();expect(fixture.requests.deleted).toHaveLength(0);
+  await dialog.getByRole('button',{name:'Delete campaign permanently',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0);expect(fixture.requests.deleted).toEqual(['bulk-saved']);
+});
+
+test('keeps failed deletion reviewable and blocks repeated actions or dismissal while deleting',async({page})=>{
+  let release!:()=>void;const pending=new Promise<void>(resolve=>{release=resolve;});const fixture=await workspace(page,{campaigns:[campaign('PAUSED')],deleteError:'The campaign could not be deleted. Try again.',beforeDelete:()=>pending});await page.goto('/bulk-messaging');await page.getByRole('button',{name:'Delete campaign: Weekend offer',exact:true}).click();const dialog=page.getByRole('dialog'),remove=dialog.getByRole('button',{name:'Delete campaign permanently',exact:true});await remove.click();await expect(remove).toBeDisabled();await expect.poll(()=>fixture.requests.deleted.length).toBe(1);await dialog.getByRole('button',{name:'Close dialog',exact:true}).click();await expect(dialog).toBeVisible();expect(fixture.requests.deleted).toHaveLength(1);
+  release();await expect(dialog.getByRole('alert')).toContainText('could not be deleted');await expect(remove).toBeEnabled();await expect(dialog.getByRole('group',{name:'Confirm campaign deletion',exact:true})).toBeVisible();await expect(dialog.getByRole('button',{name:'Keep campaign',exact:true})).toBeEnabled();
 });

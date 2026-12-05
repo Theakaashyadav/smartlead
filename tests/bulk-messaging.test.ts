@@ -1,18 +1,22 @@
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import {db} from '@/lib/db';
-import {AppError,decrypt,hash} from '@/lib/security';
+import {db,databaseTransaction,usingSQLite} from '@/lib/db';
+import {AppError,decrypt,hash,loginSession} from '@/lib/security';
 import {assertBulkSubmission,bulkDelayMilliseconds,bulkMessagingAction,processBulkMessaging,receiveBulkMessagingReply,reserveBulkProviderMessage} from '@/lib/bulk-messaging';
 import {BULK_MAX_FILE_BYTES,normalizeBulkPhone,parseBulkRecipients,type BulkCampaignDetail,type BulkState} from '@/lib/bulk-messaging-shared';
 import {validateBulkAttachment} from '@/lib/bulk-attachments';
 import {UncertainDelivery,type SendInput,type WhatsAppProvider} from '@/lib/whatsapp';
 import type {IncomingWhatsAppMessage} from '@/lib/whatsapp-followup-shared';
 import {clearTestModels} from './database-fixture';
+const cookieStore=vi.hoisted(()=>new Map<string,string>());
+vi.mock('next/headers',()=>({cookies:async()=>({get:(key:string)=>cookieStore.has(key)?{value:cookieStore.get(key)}:undefined,set:(key:string,value:string)=>cookieStore.set(key,value),delete:(key:string)=>cookieStore.delete(key)})}));
+import {PUT,DELETE} from '@/app/api/[...path]/route';
 
 const start=new Date('2026-12-05T10:00:00.000Z').getTime();
 let now=start;
 const advance=(milliseconds:number)=>{now+=milliseconds;vi.setSystemTime(now);};
 
 beforeEach(async()=>{
+  cookieStore.clear();
   vi.useFakeTimers({toFake:['Date']});now=start;vi.setSystemTime(now);
   await clearTestModels(['WhatsAppBulkMessage','WhatsAppBulkCampaign','WhatsAppAdContext','WhatsAppFollowupIncoming','WhatsAppFollowupMessage','WhatsAppFollowupConversation','WhatsAppFollowupRule','FeedbackToken','Feedback','Followup','Message','Assignment','Lead','RuleRecipient','DistributionRule','SheetAccess','SyncLog','Sheet','Employee','AuthSession','ResetToken','User','Sender','GoogleCredential','Job','AuditLog','Setting','RateLimit']);
   await db.organization.upsert({where:{id:'legacy'},create:{id:'legacy',name:'Bulk tests'},update:{}});
@@ -77,6 +81,58 @@ describe('bulk recipient imports and attachments',()=>{
 });
 
 describe('bulk campaign API and durable sending',()=>{
+  it('pauses through the authenticated live API shape even when the worker is offline, then deletes safely',async()=>{
+    const f=await fixture(),campaign=await f.create();await f.status(campaign.id,'RUNNING');await loginSession(f.user);
+    await db.setting.delete({where:{key:'simple:worker'}});
+    const path=['simple','bulk-messaging',campaign.id,'status'];
+    const pause=await PUT(new Request(`http://localhost:3000/api/${path.join('/')}`,{method:'PUT',headers:{origin:'http://localhost:3000','content-type':'application/json'},body:JSON.stringify({status:'PAUSED'})}),{params:Promise.resolve({path})});
+    expect(pause.status).toBe(200);expect(await pause.json()).toMatchObject({data:{id:campaign.id,status:'PAUSED',counts:{PENDING:3}}});
+    const deletePath=path.slice(0,-1),deleted=await DELETE(new Request(`http://localhost:3000/api/${deletePath.join('/')}`,{method:'DELETE',headers:{origin:'http://localhost:3000'}}),{params:Promise.resolve({path:deletePath})});
+    expect(deleted.status).toBe(200);expect(await deleted.json()).toEqual({data:{deleted:true}});expect(f.sent).toHaveLength(0);
+  });
+  it('pauses without entering the contended account transaction or resetting its durable cooldown',async()=>{
+    const f=await fixture(),campaign=await f.create();await f.status(campaign.id,'RUNNING');await f.tick();
+    const before=await f.control();
+    const transactions=vi.spyOn(db,'$transaction').mockRejectedValue(Object.assign(new Error('Write conflict'),{code:'P2034'}));
+    expect(await f.status(campaign.id,'PAUSED')).toMatchObject({status:'PAUSED'});
+    expect(transactions).not.toHaveBeenCalled();expect(await f.control()).toEqual(before);expect(f.sent).toHaveLength(1);
+  });
+  it('returns the persisted paused state if its later audit write fails',async()=>{
+    const f=await fixture(),campaign=await f.create();await f.status(campaign.id,'RUNNING');
+    const log=vi.spyOn(console,'error').mockImplementation(()=>{});
+    vi.spyOn(db.auditLog,'create').mockRejectedValueOnce(new Error('Private database audit details'));
+    expect(await f.status(campaign.id,'PAUSED')).toMatchObject({status:'PAUSED'});
+    expect((await f.state(campaign.id)).status).toBe('PAUSED');
+    expect(log).toHaveBeenCalledWith(JSON.stringify({event:'bulk_campaign_audit_failed',code:'UNKNOWN'}));expect(JSON.stringify(log.mock.calls)).not.toContain('Private');
+  });
+  it.skipIf(usingSQLite)('pauses while another Mongo transaction holds the sender control and rejects its later handoff',async()=>{
+    const f=await fixture(),campaign=await f.create();await f.status(campaign.id,'RUNNING');
+    const message=campaign.recipients[0],claimToken='held-live-claim';
+    await db.whatsAppBulkMessage.update({where:{id:message.id},data:{status:'PROCESSING',claimToken,processingAt:new Date()}});
+    const control={...(await f.control()),activeMessageId:message.id,claimToken};
+    await db.setting.update({where:{key:`whatsapp-bulk-account:${f.sender.id}`},data:{value:control}});
+    let locked!:()=>void,release!:()=>void;
+    const acquired=new Promise<void>(resolve=>{locked=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
+    const holder=databaseTransaction(async tx=>{
+      await tx.setting.update({where:{key:`whatsapp-bulk-account:${f.sender.id}`},data:{value:{...control,revision:'held-by-other-worker'}}});
+      locked();await gate;
+    });
+    await acquired;
+    try{
+      expect(await f.status(campaign.id,'PAUSED')).toMatchObject({status:'PAUSED',counts:{PROCESSING:1}});
+      expect((await f.state(campaign.id)).status).toBe('PAUSED');
+    }finally{release();await holder;}
+    await expect(assertBulkSubmission(message.id,f.sender.id,claimToken)).rejects.toMatchObject({code:'PAUSED'});
+    expect(await f.control()).toMatchObject({nextSendAt:control.nextSendAt,activeMessageId:message.id,claimToken});expect(f.sent).toHaveLength(0);
+  });
+  it('does not rewrite the account mutex on overlapping worker ticks while a send is active',async()=>{
+    const f=await fixture(),campaign=await f.create();await f.status(campaign.id,'RUNNING');
+    let claimed!:(input:SendInput)=>void,release!:()=>void;
+    const acquired=new Promise<SendInput>(resolve=>{claimed=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
+    f.sendMessage.mockImplementationOnce(async input=>{claimed(input);await gate;await assertBulkSubmission(input.messageId!,f.sender.id,input.bulkClaimToken);return {id:'one-active-submission',status:'SUBMITTED'};});
+    const active=f.tick();await acquired;const before=await f.control();
+    try{await Promise.all([f.tick(),f.tick(),f.tick()]);expect(await f.control()).toEqual(before);expect(f.sendMessage).toHaveBeenCalledTimes(1);}finally{release();await active;}
+  });
   it('saves encrypted drafts idempotently, filters duplicate and own numbers, and scopes every account and campaign to its organization',async()=>{
     const f=await fixture(),config=f.config({recipients:[{phone:'9876543211'},{phone:'+919876543211'},{phone:'9876543210'}]});
     const campaign=await f.call([],'POST',config),again=await f.call([],'POST',config);
