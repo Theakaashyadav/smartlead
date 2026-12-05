@@ -17,10 +17,10 @@ function conversation(id:string,name:string,status:FollowupConversation['status'
   return {id,ruleId:'saved-flow',ruleName:'Property ad follow-up',accountId:accounts[0].id,name,phone:'+919876543215',project:'Noida Studios',status,forwardStatus:'NOT_READY',questionIndex:status==='WAITING_ANSWER'?1:0,questions:config().questions,answers:status==='WAITING_ANSWER'?[{questionId:'budget',question:'What is your budget?',answer:'Around 50 lakh',answeredAt:iso()}]:[],recipient:null,startedAt:iso(),lastInboundAt:iso(),lastOutboundAt:iso(),ad:{id:'studio-ad',title:'Noida Studio Launch',sourceUrl:'https://www.instagram.com/p/studio-ad/'},error:status==='NEEDS_REVIEW'?'WhatsApp acceptance is uncertain. Check the linked account before continuing.':null,messages:status==='NEEDS_REVIEW'?[{id:'uncertain-question',direction:'OUT',kind:'QUESTION',body:'What is your budget?',status:'UNCERTAIN',recipient:'+919876543215',createdAt:iso(),error:'Acceptance is uncertain.'}]:[{id:`${id}-inquiry`,direction:'IN',kind:'REPLY',body:'Please share more details about the studios.',status:'RECEIVED',recipient:'+919876543215',createdAt:iso(),error:null}]};
 }
 
-async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[];contexts?:WhatsAppAdContextDTO[];deleteError?:string;beforeDelete?:()=>Promise<void>}={}){
+async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[];contexts?:WhatsAppAdContextDTO[];accounts?:typeof accounts;deleteError?:string;beforeDelete?:()=>Promise<void>}={}){
   const rules=options.rules||[],leads=options.leads||[],contexts=options.contexts||[];
   const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],deletedRules:[] as string[],deletedLeads:[] as string[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[],adLists:[] as {accountId:string;page:number}[],adDetails:[] as string[],mutations:[] as string[]};
-  const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'followup-ui',name:'Follow-up workspace'},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr',account:accounts[0],accounts,sheets:[]};
+  const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'followup-ui',name:'Follow-up workspace'},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr',account:(options.accounts||accounts)[0],accounts:options.accounts||accounts,sheets:[]};
   await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
   await page.route(/\/api\/simple\/contacts(?:\?.*)?$/,route=>{
     const accountId=new URL(route.request().url()).searchParams.get('accountId')||'';requests.contacts.push(accountId);
@@ -102,7 +102,7 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
   await expect(dialog).toContainText('New flows are saved paused.');
   await dialog.getByLabel('Follow-up name',{exact:true}).fill('Branch property enquiries');
-  await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[1].id);
+  await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[1].id);
   await dialog.getByLabel('Fallback project name').fill('Branch Residences');
   await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your Branch Residences enquiry! Please share your requirements.');
   await expect(dialog.getByRole('heading',{name:'Match ads to project names',exact:true})).toHaveCount(0);
@@ -142,7 +142,7 @@ test('immediate sharing previews only identity fields and edits do not activate 
   const saved={...rule(),adMappings:[{match:'legacy-ad',project:'Saved legacy project'}]};
   const f=await workspace(page,{rules:[saved]});await page.goto('/whatsapp-followups');
   await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
-  await expect(dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true})).toBeDisabled();
+  await expect(dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true})).toBeDisabled();
   await expect(dialog.getByLabel('Ad automatic message to match',{exact:true})).toHaveValue(config().triggerMessage!);
   await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
   await expect(dialog.getByRole('button',{name:'Next: questions',exact:true})).toHaveCount(0);
@@ -158,7 +158,7 @@ test('creates immediate sharing without configuring questions or reminders',asyn
   await page.setViewportSize({width:390,height:844});const f=await workspace(page);await page.goto('/whatsapp-followups');
   await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
   await dialog.getByLabel('Follow-up name',{exact:true}).fill('Immediate resort leads');
-  await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[0].id);
   await dialog.getByLabel('Fallback project name').fill('Shubhkadam Resorts');
   await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your resort enquiry!');
   await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
@@ -208,7 +208,7 @@ test('creates another ad follow-up on an existing account and requires its autom
   await expect(page.getByRole('article').first()).toContainText(config().triggerMessage!);
   await page.getByRole('button',{name:'Create follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
   await dialog.getByLabel('Follow-up name',{exact:true}).fill('Resort stay enquiries');
-  await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[0].id);
   await dialog.getByLabel('Fallback project name').fill('Shubhkadam Resorts');
   await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('   ');
   await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
@@ -422,4 +422,56 @@ test('keeps failed deletions reviewable and blocks dismiss or repeat submission 
   await expect(dialog.getByRole('button',{name:'Delete lead',exact:true})).toBeDisabled();await expect(dialog.getByRole('button',{name:'Cancel',exact:true})).toBeDisabled();
   await page.keyboard.press('Escape');await expect(dialog).toBeVisible();expect(f.requests.deletedLeads).toHaveLength(2);finish();
   await expect(page.getByRole('dialog')).toHaveCount(0);await expect(page.getByRole('heading',{name:'Waiting for new enquiries',exact:true})).toBeVisible();expect(f.leads).toHaveLength(0);
+});
+
+
+test('receives enquiries on one account and selects sharing contacts and notifications from another',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const f=await workspace(page);await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Follow-up name',{exact:true}).fill('Two account resort leads');
+  await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByLabel('Fallback project name').fill('Shubhkadam Resorts');await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your stay enquiry!');
+  await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();
+  const sharing=dialog.getByRole('combobox',{name:'Account that shares leads and notifications',exact:true});await expect(sharing).toHaveValue(accounts[0].id);
+  await sharing.selectOption(accounts[1].id);await expect(dialog.getByRole('checkbox',{name:/Sales team/})).toHaveCount(0);await dialog.getByRole('checkbox',{name:/Branch team/}).check();
+  await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await dialog.getByRole('group',{name:'Executive follow-up notification recipient',exact:true}).getByRole('radio',{name:/Branch executive/}).check();
+  await dialog.getByRole('group',{name:'Your follow-up notification recipient',exact:true}).getByRole('radio',{name:/Branch owner/}).check();
+  const review=dialog.locator('.wf-review');await expect(review).toContainText('Receives leads and asks questions');await expect(review).toContainText(accounts[0].phone);await expect(review).toContainText('Shares leads and notifications');await expect(review).toContainText(accounts[1].phone);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await page.screenshot({path:test.info().outputPath('dual-account-review-mobile.png'),fullPage:true});
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.created[0]).toMatchObject({accountId:accounts[0].id,sharingAccountId:accounts[1].id,recipients:[{phone:contacts[accounts[1].id][0].phone}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone});
+  await expect(page.getByRole('article')).toContainText('Receives and follows up:');await expect(page.getByRole('article')).toContainText('Shares and notifies:');await expect(page.getByRole('article')).toContainText(accounts[1].phone);
+  const lead={...conversation('dual-account-lead','Dual Account Guest','WAITING_ANSWER'),ruleId:'new-flow',sharingAccountId:accounts[1].id};f.leads.push(lead);
+  await page.getByRole('button',{name:/Incoming leads/}).click();await page.getByRole('button',{name:'View lead',exact:true}).click();const detail=page.getByRole('dialog');
+  await expect(detail.locator('.wf-detail-facts')).toContainText(accounts[0].phone);await expect(detail.locator('.wf-detail-facts')).toContainText(accounts[1].phone);
+});
+
+test('changing sharing account clears its saved destinations and notification choices',async({page})=>{
+  const saved={...rule(),sendTiming:'IMMEDIATE' as const,questions:[],greeting:'',sharingAccountId:accounts[0].id};const f=await workspace(page,{rules:[saved]});await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true})).toBeDisabled();
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('checkbox',{name:/Sales team/})).toBeChecked();
+  await dialog.getByRole('combobox',{name:'Account that shares leads and notifications',exact:true}).selectOption(accounts[1].id);
+  await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();await expect(dialog.getByRole('alert')).toContainText('Choose at least one lead recipient.');
+  await dialog.getByRole('checkbox',{name:/Branch team/}).check();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await expect(dialog.getByRole('group',{name:'Executive follow-up notification recipient',exact:true}).getByRole('radio',{name:/Branch executive/})).not.toBeChecked();
+  await expect(dialog.getByRole('group',{name:'Your follow-up notification recipient',exact:true}).getByRole('radio',{name:/Branch owner/})).not.toBeChecked();
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.updated[0]).toMatchObject({accountId:accounts[0].id,sharingAccountId:accounts[1].id,recipients:[{phone:contacts[accounts[1].id][0].phone}],executiveNotificationPhone:null,notificationPhone:null});
+});
+
+test('preserves sharing recipients when only receiving account changes and waits for disconnected sharing account',async({page})=>{
+  const f=await workspace(page);await page.goto('/whatsapp-followups');await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Follow-up name',{exact:true}).fill('Independent account selections');await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByLabel('Fallback project name').fill('Resort');await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('A unique resort message');await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('combobox',{name:'Account that shares leads and notifications',exact:true}).selectOption(accounts[1].id);await dialog.getByRole('checkbox',{name:/Branch team/}).check();
+  await dialog.getByRole('button',{name:'Back',exact:true}).click();await dialog.getByRole('combobox',{name:'Account that receives leads and asks questions',exact:true}).selectOption(accounts[1].id);
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('combobox',{name:'Account that shares leads and notifications',exact:true})).toHaveValue(accounts[1].id);await expect(dialog.getByRole('checkbox',{name:/Branch team/})).toBeChecked();
+  await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,sharingAccountId:accounts[1].id});
+});
+
+test('requires both receiving and sharing accounts connected before activation',async({page})=>{
+  const linked=accounts.map(account=>({...account,status:account.id===accounts[1].id?'DISCONNECTED':'CONNECTED'}));const saved={...rule(),sharingAccountId:accounts[1].id};
+  await workspace(page,{rules:[saved],accounts:linked});await page.goto('/whatsapp-followups');await expect(page.getByRole('button',{name:'Activate follow-up',exact:true})).toBeDisabled();
+  await expect(page.getByRole('article')).toContainText('Connect both selected accounts');
 });

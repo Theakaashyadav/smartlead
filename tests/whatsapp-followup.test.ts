@@ -63,6 +63,101 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
 const choiceQuestions=[{id:'budget',text:'What is your budget?',options:['Under 50 lakh','50–75 lakh','Above 75 lakh']},{id:'city',text:'Which city are you looking in?'}];
 
+describe('separate receiving and sharing WhatsApp accounts',()=>{
+  async function dualFixture(overrides:Partial<FollowupConfig>={}){
+    const f=await fixture(overrides,false);
+    const sharing=await db.sender.create({data:{organizationId:f.user.organizationId,name:'Lead sharing',provider:'WEB',status:'CONNECTED',phone:'+919876542994'}});
+    await f.call([f.rule.id],'PUT',{...f.config,sharingAccountId:sharing.id});await f.activate();
+    const shared:Array<{accountId:string;input:SendInput}>=[];
+    const providerFor=(accountId:string)=>({sendMessage:async(input:SendInput)=>{
+      await assertFollowupSubmission(input.messageId!,accountId,input.followupClaimToken);
+      shared.push({accountId,input});return {id:`shared-${crypto.randomUUID()}`,status:'SUBMITTED'};
+    }}) as unknown as WhatsAppProvider;
+    const dispatchVia=async(kind:string,accountId=sharing.id,conversationId?:string)=>{
+      const message=await f.outgoing(kind,conversationId);advance();
+      await dispatchFollowupMessage(message.id,f.user.organizationId,providerFor(accountId));
+      return db.whatsAppFollowupMessage.findUniqueOrThrow({where:{id:message.id}});
+    };
+    return {...f,sharing,shared,providerFor,dispatchVia};
+  }
+
+  it('keeps questions, poll answers, reminders and thanks on the receiving account and shares through the other account',async()=>{
+    const f=await dualFixture({questions:choiceQuestions,maxReminders:1});const lead=await f.askFirst();const poll=await f.outgoing('QUESTION',lead.id,0);
+    expect(lead.senderId).toBe(f.sender.id);expect(poll.senderId).toBe(f.sender.id);
+    expect(await f.detail(lead.id)).toMatchObject({accountId:f.sender.id,sharingAccountId:f.sharing.id});
+    await f.reply('',undefined,{accountId:f.sharing.id,choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    expect((await f.conversation()).answers).toEqual([]);
+    await f.reply('Unsure');expect((await f.outgoing('CLARIFICATION')).senderId).toBe(f.sender.id);
+    advance(5*60000+1);await maintain();expect((await f.outgoing('REMINDER')).senderId).toBe(f.sender.id);
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});
+    await f.dispatch('QUESTION',lead.id,1);await f.reply('Noida');
+    const thanks=await f.outgoing('THANKS'),shared=await f.outgoing('LEAD');
+    expect(thanks.senderId).toBe(f.sender.id);expect(shared.senderId).toBe(f.sharing.id);
+    await f.dispatch('THANKS');
+    await expect(f.dispatchVia('LEAD',f.sender.id)).rejects.toMatchObject({code:'WORK_CANCELLED'});
+    expect(f.shared).toEqual([]);
+    await f.dispatchVia('LEAD');await f.dispatchVia('EXECUTIVE');await f.dispatchVia('OWNER');
+    expect(f.shared.map(sent=>[sent.accountId,sent.input.to])).toEqual([[f.sharing.id,'+919876543219'],[f.sharing.id,'+919876543216'],[f.sharing.id,'+919876543217']]);
+    expect(f.shared[0].input.body).toContain('Under 50 lakh');expect(f.shared[0].input.body).toContain('Noida');
+    expect(await f.conversation()).toMatchObject({senderId:f.sender.id,status:'COMPLETED',forwardStatus:'SUBMITTED'});
+  });
+
+  it('continues customer questions during a sharing outage and forwards ready leads even if receiving later disconnects',async()=>{
+    const f=await dualFixture({questions:[{id:'city',text:'Which city?'}]});advance();await f.incoming();const lead=await f.conversation();
+    await db.sender.update({where:{id:f.sharing.id},data:{status:'DISCONNECTED'}});
+    await f.dispatch('GREETING');await f.dispatch('QUESTION',lead.id,0);await f.reply('Noida');await f.dispatch('THANKS');
+    await expect(f.dispatchVia('LEAD')).rejects.toMatchObject({code:'DISCONNECTED'});
+    expect(await f.outgoing('LEAD')).toMatchObject({senderId:f.sharing.id,status:'QUEUED'});expect(f.shared).toEqual([]);
+    await db.sender.update({where:{id:f.sharing.id},data:{status:'CONNECTED'}});
+    await db.sender.update({where:{id:f.sender.id},data:{status:'DISCONNECTED'}});
+    await f.dispatchVia('LEAD');await f.dispatchVia('EXECUTIVE');await f.dispatchVia('OWNER');
+    expect(f.shared).toHaveLength(3);expect(await f.conversation()).toMatchObject({forwardStatus:'SUBMITTED'});
+  });
+
+  it('uses the selected sharing account for immediate leads and rechecks its connection at the final send guard',async()=>{
+    const f=await dualFixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();const message=await f.outgoing('LEAD');
+    expect((await db.whatsAppFollowupMessage.findMany()).map(row=>row.senderId)).toEqual([f.sharing.id,f.sharing.id,f.sharing.id]);
+    const interrupted={sendMessage:async(input:SendInput)=>{
+      await db.sender.update({where:{id:f.sharing.id},data:{status:'DISCONNECTED'}});
+      await assertFollowupSubmission(input.messageId!,f.sharing.id,input.followupClaimToken);
+      throw new Error('A disconnected sharing account must never send');
+    }} as unknown as WhatsAppProvider;
+    await expect(dispatchFollowupMessage(message.id,f.user.organizationId,interrupted)).rejects.toMatchObject({code:'DISCONNECTED'});
+    expect(await f.outgoing('LEAD')).toMatchObject({status:'QUEUED'});
+    await db.sender.update({where:{id:f.sharing.id},data:{status:'CONNECTED'}});await f.dispatchVia('LEAD');
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'SUBMITTED',answers:[]});
+  });
+
+  it('validates both accounts and requires both connected for activation while retaining the legacy same-account default',async()=>{
+    const f=await fixture({},false);expect(f.rule.sharingAccountId).toBe(f.sender.id);
+    const sharing=await db.sender.create({data:{organizationId:f.user.organizationId,name:'Sharing',provider:'WEB',status:'DISCONNECTED'}});
+    const meta=await db.sender.create({data:{organizationId:f.user.organizationId,name:'Cloud API',provider:'META',status:'CONNECTED'}});
+    for(const sharingAccountId of ['missing',f.foreignSender.id,meta.id])await expect(f.call([f.rule.id],'PUT',{...f.config,sharingAccountId})).rejects.toMatchObject({status:404});
+    await expect(f.call([],'POST',{...f.config,triggerMessage:'A unique other enquiry',sharingAccountId:f.foreignSender.id})).rejects.toMatchObject({status:404});
+    await expect(f.call([f.rule.id],'PUT',{...f.config,sharingAccountId:''})).rejects.toMatchObject({name:'ZodError'});
+    await f.call([f.rule.id],'PUT',{...f.config,sharingAccountId:sharing.id});
+    await expect(f.activate()).rejects.toMatchObject({status:409});
+    await db.sender.update({where:{id:sharing.id},data:{status:'CONNECTED'}});await db.sender.update({where:{id:f.sender.id},data:{status:'DISCONNECTED'}});
+    await expect(f.activate()).rejects.toMatchObject({status:409});
+    await db.sender.update({where:{id:f.sender.id},data:{status:'CONNECTED'}});await expect(f.activate()).resolves.toMatchObject({enabled:true,sharingAccountId:sharing.id});
+    await db.whatsAppFollowupRule.update({where:{id:f.rule.id},data:{config:f.config}});
+    expect((await f.call<FollowupState>([])).rules[0].sharingAccountId).toBe(f.sender.id);
+    advance();await f.incoming();expect((await f.outgoing('GREETING')).senderId).toBe(f.sender.id);
+  });
+
+  it('preserves an old lead’s sharing account when future leads switch accounts or an older editor omits the field',async()=>{
+    const f=await dualFixture({questions:[{id:'city',text:'Which city?'}]});const previous=await f.askFirst();
+    const changed=await db.sender.create({data:{organizationId:f.user.organizationId,name:'New sharing',provider:'WEB',status:'CONNECTED'}});
+    await f.call([f.rule.id],'PUT',{...f.config,sharingAccountId:changed.id});
+    await expect(f.call([f.rule.id],'PUT',{...f.config,name:'Older editor save'})).resolves.toMatchObject({sharingAccountId:changed.id});
+    await f.reply('Noida');expect((await f.outgoing('LEAD',previous.id)).senderId).toBe(f.sharing.id);
+    await f.dispatchVia('LEAD',f.sharing.id,previous.id);
+    await f.askFirst('+919800000002');await f.reply('Delhi','+919800000002');const next=await f.conversation('+919800000002');
+    expect((await f.outgoing('LEAD',next.id)).senderId).toBe(changed.id);await f.dispatchVia('LEAD',changed.id,next.id);
+    expect(await f.detail(previous.id)).toMatchObject({sharingAccountId:f.sharing.id});expect(await f.detail(next.id)).toMatchObject({sharingAccountId:changed.id});
+  });
+});
+
 describe('sharing timing and optional questionnaires',()=>{
   it('accepts immediate flows without questionnaire fields and ignores hidden invalid drafts',async()=>{
     const f=await fixture({},false);

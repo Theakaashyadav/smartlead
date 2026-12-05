@@ -19,6 +19,8 @@ const json=(value:unknown)=>JSON.parse(JSON.stringify(value)) as Prisma.InputJso
 const customerKinds=new Set(['GREETING','QUESTION_PROMPT','QUESTION','REMINDER','CLARIFICATION','THANKS']);
 const indexedCustomerKinds=new Set(['QUESTION_PROMPT','QUESTION','REMINDER','CLARIFICATION']);
 const forwardKinds=new Set(['LEAD','LEAD_PART']);
+const sharingKinds=new Set([...forwardKinds,'EXECUTIVE','OWNER']);
+const disconnectedAccount=(kind:string)=>sharingKinds.has(kind)?'Reconnect the WhatsApp account used to share leads and notifications.':'Reconnect the WhatsApp account that receives leads and asks questions.';
 const stopped=new Set(['PAUSED','OPTED_OUT']);
 const windowMs=24*60*60000;
 const optOut=(text:string)=>FOLLOWUP_OPT_OUT_WORDS.includes(text.trim().toLowerCase().replace(/[.!?]+$/,'').trim());
@@ -32,6 +34,7 @@ const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:req
 const immediateFields={greeting:'',completionMessage:'',questions:[],maxReminders:0 as const,reminderAfterMinutes:30};
 const configSchema=z.preprocess(value=>value&&typeof value==='object'&&!Array.isArray(value)&&(value as {sendTiming?:unknown}).sendTiming==='IMMEDIATE'?{...value,...immediateFields}:value,z.object({
   accountId:z.string().trim().min(1).max(200),name:z.string().trim().min(1).max(100),fallbackProject:z.string().trim().min(1).max(120),
+  sharingAccountId:z.string().trim().min(1).max(200).optional(),
   testMode:z.boolean().default(false),
   triggerMessage:z.string().trim().max(2000).default(''),
   greeting:z.string().trim().max(2000).default(''),completionMessage:z.string().trim().max(2000).default(''),
@@ -56,7 +59,8 @@ async function transact<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
   }
   throw new Error('Follow-up transaction retry exhausted');
 }
-const snapshot=(value:Prisma.JsonValue)=>{const config=value as unknown as Snapshot;return {...config,testMode:config.testMode===true};};
+const snapshot=(value:Prisma.JsonValue)=>{const config=value as unknown as Snapshot;return {...config,sharingAccountId:config.sharingAccountId||config.accountId,testMode:config.testMode===true};};
+const senderFor=(conversation:Conversation,kind:string)=>sharingKinds.has(kind)?snapshot(conversation.config).sharingAccountId||conversation.senderId:conversation.senderId;
 async function lockAccount(tx:Tx,senderId:string){
   const key=`whatsapp-followup-account:${senderId}`;
   await tx.setting.upsert({where:{key},create:{key,value:{revision:opaqueToken()}},update:{value:{revision:opaqueToken()}}});
@@ -121,7 +125,7 @@ function selectedOption(options:string[],text:string){
 }
 async function queue(tx:Tx,conversation:Conversation,stage:string,kind:string,body:string,recipient=conversation.phone,questionIndex:number|null=null,dependsOnId:string|null=null,payload?:PollPayload){
   const id=messageId(conversation.id,stage);
-  const message=await tx.whatsAppFollowupMessage.upsert({where:{id},create:{id,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:conversation.senderId,kind,questionIndex,recipient,encryptedBody:encrypt(body),dependsOnId,...(payload?{encryptedPayload:encrypt(JSON.stringify(payload))}:{})},update:{}});
+  const message=await tx.whatsAppFollowupMessage.upsert({where:{id},create:{id,organizationId:conversation.organizationId,conversationId:conversation.id,senderId:senderFor(conversation,kind),kind,questionIndex,recipient,encryptedBody:encrypt(body),dependsOnId,...(payload?{encryptedPayload:encrypt(JSON.stringify(payload))}:{})},update:{}});
   await kick(tx,message);return message;
 }
 async function queueQuestion(tx:Tx,conversation:Conversation,index:number,dependsOnId:string|null=null){
@@ -293,14 +297,14 @@ async function context(id:string,organizationId?:string){
   const message=await db.whatsAppFollowupMessage.findFirst({where:{id,...(organizationId?{organizationId}: {})}});
   if(!message)return null;
   const [conversation,sender]=await Promise.all([db.whatsAppFollowupConversation.findFirst({where:{id:message.conversationId,organizationId:message.organizationId}}),db.sender.findFirst({where:{id:message.senderId,organizationId:message.organizationId,provider:'WEB'}})]);
-  if(!conversation||!sender)return null;
-  const rule=await db.whatsAppFollowupRule.findFirst({where:{id:conversation.ruleId,organizationId:conversation.organizationId,senderId:sender.id}});
+  if(!conversation||!sender||senderFor(conversation,message.kind)!==sender.id)return null;
+  const rule=await db.whatsAppFollowupRule.findFirst({where:{id:conversation.ruleId,organizationId:conversation.organizationId,senderId:conversation.senderId}});
   return rule?{message,conversation,sender,rule}:null;
 }
 async function gates(state:NonNullable<Awaited<ReturnType<typeof context>>>){
   const {message,conversation,rule,sender}=state;
   if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
-  if(sender.status!=='CONNECTED')throw new AppError(409,'Reconnect this follow-up’s WhatsApp account.','DISCONNECTED');
+  if(sender.status!=='CONNECTED')throw new AppError(409,disconnectedAccount(message.kind),'DISCONNECTED');
   if(customerKinds.has(message.kind)){
     if(conversation.status==='NEEDS_REVIEW')throw new AppError(409,'Review the uncertain message before continuing.','PAUSED');
     if(Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'Waiting for a new customer message before continuing this conversation.','PAUSED');
@@ -318,18 +322,18 @@ export async function assertFollowupSubmission(id:string,senderId:string,expecte
   await transact(async tx=>{
     const conversation=await tx.whatsAppFollowupConversation.findUnique({where:{id:state.conversation.id}});
     const rule=await tx.whatsAppFollowupRule.findUnique({where:{id:state.rule.id}});
-    if(!conversation||!rule)throw new AppError(409,'This follow-up message was cancelled.','WORK_CANCELLED');
+    if(!conversation||!rule||rule.organizationId!==state.message.organizationId||rule.senderId!==conversation.senderId||senderFor(conversation,state.message.kind)!==senderId)throw new AppError(409,'This follow-up message was cancelled.','WORK_CANCELLED');
     if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
     if(customerKinds.has(state.message.kind)){
       if(conversation.status==='NEEDS_REVIEW'||Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'This conversation is waiting for review or a new customer reply.','PAUSED');
       if(indexedCustomerKinds.has(state.message.kind)&&state.message.questionIndex!==conversation.questionIndex)throw new AppError(409,'This question is no longer current.','WORK_CANCELLED');
       if(['REMINDER','CLARIFICATION'].includes(state.message.kind)&&conversation.status!=='WAITING_ANSWER')throw new AppError(409,'This reminder is no longer needed.','WORK_CANCELLED');
     }
-    if((await tx.sender.findFirst({where:{id:senderId,organizationId:state.message.organizationId,provider:'WEB'},select:{status:true}}))?.status!=='CONNECTED')throw new AppError(409,'Reconnect this follow-up’s WhatsApp account.','DISCONNECTED');
+    if((await tx.sender.findFirst({where:{id:senderId,organizationId:state.message.organizationId,provider:'WEB'},select:{status:true}}))?.status!=='CONNECTED')throw new AppError(409,disconnectedAccount(state.message.kind),'DISCONNECTED');
     if(state.message.claimToken?.startsWith('job:')&&!(await tx.job.updateMany({where:{type:'WHATSAPP_FOLLOWUP',entityId:id,status:'PROCESSING',lockToken:state.message.claimToken.slice(4)},data:{lockedAt:new Date()}})).count)throw new AppError(409,'The worker lost ownership of this follow-up message.','WORK_CANCELLED');
     await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
     await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
-    const changed=await tx.whatsAppFollowupMessage.updateMany({where:{id,status:'PROCESSING',claimToken:state.message.claimToken},data:{sendStartedAt:state.message.sendStartedAt||new Date()}});
+    const changed=await tx.whatsAppFollowupMessage.updateMany({where:{id,senderId,status:'PROCESSING',claimToken:state.message.claimToken},data:{sendStartedAt:state.message.sendStartedAt||new Date()}});
     if(!changed.count)throw new AppError(409,'This follow-up no longer owns its send.','WORK_CANCELLED');
   });
 }
@@ -423,12 +427,12 @@ export async function maintainWhatsAppFollowups(){
 
 async function publicRule(rule:WhatsAppFollowupRule):Promise<FollowupRule>{
   const config=configSchema.parse(rule.config);
-  return {...config,id:rule.id,enabled:rule.enabled,activatedAt:rule.activatedAt?.toISOString()||null,createdAt:rule.createdAt.toISOString(),updatedAt:rule.updatedAt.toISOString(),conversationCount:await db.whatsAppFollowupConversation.count({where:{ruleId:rule.id}})};
+  return {...config,sharingAccountId:config.sharingAccountId||rule.senderId,id:rule.id,enabled:rule.enabled,activatedAt:rule.activatedAt?.toISOString()||null,createdAt:rule.createdAt.toISOString(),updatedAt:rule.updatedAt.toISOString(),conversationCount:await db.whatsAppFollowupConversation.count({where:{ruleId:rule.id}})};
 }
 async function publicConversation(conversation:Conversation):Promise<FollowupConversation>{
   const config=snapshot(conversation.config);
   const ad=conversation.ad?whatsappAdEvidence(conversation.ad as IncomingWhatsAppMessage['ad']&{},config).ad:undefined;
-  return {id:conversation.id,ruleId:conversation.ruleId,ruleName:config.ruleName,accountId:conversation.senderId,name:conversation.name,phone:conversation.phone,project:conversation.project,status:conversation.status as FollowupConversation['status'],forwardStatus:conversation.forwardStatus as FollowupConversation['forwardStatus'],questionIndex:conversation.questionIndex,questions:config.questions,answers:answers(conversation),recipient:conversation.recipient as {name:string;phone:string}|null,startedAt:conversation.startedAt.toISOString(),lastInboundAt:conversation.lastInboundAt.toISOString(),lastOutboundAt:conversation.lastOutboundAt?.toISOString()||null,ad,purpose:ad?.purpose||null,error:conversation.error};
+  return {id:conversation.id,ruleId:conversation.ruleId,ruleName:config.ruleName,accountId:conversation.senderId,sharingAccountId:config.sharingAccountId||conversation.senderId,name:conversation.name,phone:conversation.phone,project:conversation.project,status:conversation.status as FollowupConversation['status'],forwardStatus:conversation.forwardStatus as FollowupConversation['forwardStatus'],questionIndex:conversation.questionIndex,questions:config.questions,answers:answers(conversation),recipient:conversation.recipient as {name:string;phone:string}|null,startedAt:conversation.startedAt.toISOString(),lastInboundAt:conversation.lastInboundAt.toISOString(),lastOutboundAt:conversation.lastOutboundAt?.toISOString()||null,ad,purpose:ad?.purpose||null,error:conversation.error};
 }
 async function conversationFor(id:string,organizationId:string){
   const conversation=await db.whatsAppFollowupConversation.findFirst({where:{id,organizationId}});
@@ -486,18 +490,22 @@ export async function whatsappFollowupAction(path:string[],method:string,request
     const body=await input(),config=configSchema.parse(body);
     if(!normalizeFollowupTrigger(config.triggerMessage))throw new AppError(400,'Paste the unique automatic ad message for this follow-up.');
     const account=await db.sender.findFirst({where:{id:config.accountId,organizationId,provider:'WEB'}});
-    if(!account)throw new AppError(404,'WhatsApp account not found.');
+    if(!account)throw new AppError(404,'Receiving WhatsApp account not found.');
     const existing=path[0]?await ruleFor(path[0],organizationId):null;
-    if(existing&&existing.senderId!==config.accountId)throw new AppError(400,'An existing setup keeps its WhatsApp account. Create a setup for the other account.');
+    if(existing&&existing.senderId!==config.accountId)throw new AppError(400,'An existing setup keeps its receiving WhatsApp account. Create a setup for the other receiving account.');
     const rule=await transact(async tx=>{
       await lockAccount(tx,config.accountId);
       await uniqueTrigger(tx,config.accountId,config.triggerMessage,existing?.id);
-      if(!existing)return tx.whatsAppFollowupRule.create({data:{organizationId,senderId:config.accountId,name:config.name,config:json({...config,testModeActivatedAt:config.testMode?Date.now():null,revision:opaqueToken(),ruleName:config.name})}});
-      const current=await tx.whatsAppFollowupRule.findFirst({where:{id:existing.id,organizationId}});
-      if(!current)throw new AppError(404,'WhatsApp follow-up not found.');
-      const previous=snapshot(current.config),testMode=Object.hasOwn(body,'testMode')?config.testMode:previous.testMode;
-      const testModeActivatedAt=testMode?(previous.testMode?previous.testModeActivatedAt??current.activatedAt?.getTime()??Date.now():Date.now()):null;
-      return tx.whatsAppFollowupRule.update({where:{id:current.id},data:{name:config.name,config:json({...config,testMode,testModeActivatedAt,revision:opaqueToken(),ruleName:config.name}),version:{increment:1}}});
+      const current=existing?await tx.whatsAppFollowupRule.findFirst({where:{id:existing.id,organizationId}}):null;
+      if(existing&&!current)throw new AppError(404,'WhatsApp follow-up not found.');
+      const previous=current?snapshot(current.config):null;
+      const sharingAccountId=config.sharingAccountId||previous?.sharingAccountId||config.accountId;
+      if(!await tx.sender.findFirst({where:{id:sharingAccountId,organizationId,provider:'WEB'},select:{id:true}}))throw new AppError(404,'Sharing WhatsApp account not found.');
+      const savedConfig={...config,sharingAccountId};
+      if(!current)return tx.whatsAppFollowupRule.create({data:{organizationId,senderId:config.accountId,name:config.name,config:json({...savedConfig,testModeActivatedAt:config.testMode?Date.now():null,revision:opaqueToken(),ruleName:config.name})}});
+      const testMode=Object.hasOwn(body,'testMode')?config.testMode:previous!.testMode;
+      const testModeActivatedAt=testMode?(previous!.testMode?previous!.testModeActivatedAt??current.activatedAt?.getTime()??Date.now():Date.now()):null;
+      return tx.whatsAppFollowupRule.update({where:{id:current.id},data:{name:config.name,config:json({...savedConfig,testMode,testModeActivatedAt,revision:opaqueToken(),ruleName:config.name}),version:{increment:1}}});
     });
     await audit(user.id,existing?'UPDATE_WHATSAPP_FOLLOWUP':'CREATE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);return publicRule(rule);
   }
@@ -515,14 +523,19 @@ export async function whatsappFollowupAction(path:string[],method:string,request
   }
   if(path.length===2&&path[1]==='enabled'&&method==='PUT'){
     const rule=await ruleFor(path[0],organizationId),{enabled}=z.object({enabled:z.boolean()}).parse(await input());
-    if(enabled){
-      if(!normalizeFollowupTrigger(snapshot(rule.config).triggerMessage||''))throw new AppError(400,'Edit this follow-up and paste its automatic ad message before activating it.');
-      await requireWhatsAppWorker();if((await db.sender.findFirst({where:{id:rule.senderId,organizationId,provider:'WEB'}}))?.status!=='CONNECTED')throw new AppError(409,'Connect this WhatsApp account before activating follow-up.');
-    }
+    if(enabled)await requireWhatsAppWorker();
     const updated=await transact(async tx=>{
       await lockAccount(tx,rule.senderId);
       const current=await tx.whatsAppFollowupRule.findFirst({where:{id:rule.id,organizationId}});
       if(!current)throw new AppError(404,'WhatsApp follow-up not found.');
+      if(enabled){
+        const config=snapshot(current.config);
+        if(!normalizeFollowupTrigger(config.triggerMessage||''))throw new AppError(400,'Edit this follow-up and paste its automatic ad message before activating it.');
+        const accountIds=[...new Set([current.senderId,config.sharingAccountId||current.senderId])];
+        const accounts=await tx.sender.findMany({where:{id:{in:accountIds},organizationId,provider:'WEB'},select:{id:true,status:true}});
+        if(accounts.length!==accountIds.length)throw new AppError(404,'A selected WhatsApp account is no longer available.');
+        if(accounts.some(account=>account.status!=='CONNECTED'))throw new AppError(409,'Connect the receiving and sharing WhatsApp accounts before activating follow-up.');
+      }
       return tx.whatsAppFollowupRule.update({where:{id:current.id},data:{enabled,...(enabled&&!current.enabled?{activatedAt:new Date()}:{}),version:{increment:1}}});
     });
     if(enabled)for(const conversation of await db.whatsAppFollowupConversation.findMany({where:{ruleId:rule.id,status:{notIn:['PAUSED','OPTED_OUT']}},take:500}))await kickConversation(conversation.id,organizationId);

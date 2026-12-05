@@ -17,6 +17,7 @@ export type FollowupQuestion={id:string;text:string;options?:string[]};
 export type FollowupRecipient={name:string;phone:string;leadCount:number};
 export type FollowupConfig={
   accountId:string;name:string;fallbackProject:string;greeting:string;completionMessage:string;
+  sharingAccountId?:string;
   triggerMessage?:string;
   testMode?:boolean;
   questions:FollowupQuestion[];sendTiming:'IMMEDIATE'|'AFTER_ANSWERS';
@@ -31,6 +32,7 @@ export type FollowupForwardStatus='NOT_READY'|'QUEUED'|'SUBMITTED'|'FAILED'|'UNC
 export type FollowupAnswer={questionId:string;question:string;answer:string;answeredAt:string};
 export type FollowupConversation={
   id:string;ruleId:string;ruleName:string;accountId:string;name:string;phone:string;project:string;
+  sharingAccountId?:string;
   status:FollowupConversationStatus;forwardStatus:FollowupForwardStatus;questionIndex:number;
   questions:FollowupQuestion[];answers:FollowupAnswer[];recipient:{name:string;phone:string}|null;
   startedAt:string;lastInboundAt:string;lastOutboundAt:string|null;
