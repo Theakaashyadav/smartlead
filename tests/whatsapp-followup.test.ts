@@ -24,7 +24,7 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
   const otherOrganization=await db.organization.create({data:{name:'Other organisation'}});
   const foreignUser=await db.user.create({data:{organizationId:otherOrganization.id,name:'Other owner',role:'SUPER_ADMIN',passwordHash:'unused'}});
   const foreignSender=await db.sender.create({data:{organizationId:otherOrganization.id,name:'Other WhatsApp',provider:'WEB',status:'CONNECTED'}});
-  const config:FollowupConfig={accountId:sender.id,name:'Property enquiries',fallbackProject:'Fallback project',greeting:'Hello {name}, welcome to {project}.',completionMessage:'Thanks {name}; our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'city',text:'Which city are you looking in?'}],sendTiming:'AFTER_ANSWERS',recipients:[{name:'Sales A',phone:'+919876543219',leadCount:2},{name:'Sales B',phone:'+919876543218',leadCount:1}],executiveNotificationPhone:'+919876543216',notificationPhone:'+919876543217',adMappings:[{match:'ad-42',project:'Sunrise Residences'}],reminderAfterMinutes:5,maxReminders:0,...overrides};
+  const config:FollowupConfig={accountId:sender.id,name:'Property enquiries',triggerMessage:'Thank you for your property enquiry with Sunrise Residences!',fallbackProject:'Fallback project',greeting:'Hello {name}, welcome to {project}.',completionMessage:'Thanks {name}; our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'city',text:'Which city are you looking in?'}],sendTiming:'AFTER_ANSWERS',recipients:[{name:'Sales A',phone:'+919876543219',leadCount:2},{name:'Sales B',phone:'+919876543218',leadCount:1}],executiveNotificationPhone:'+919876543216',notificationPhone:'+919876543217',adMappings:[{match:'ad-42',project:'Sunrise Residences'}],reminderAfterMinutes:5,maxReminders:0,...overrides};
   async function call<T=unknown>(path:string[],method='GET',body?:unknown,actor=user,query=''):Promise<T>{
     return await whatsappFollowupAction(path,method,new Request(`http://localhost/api/simple/whatsapp-followups${query}`,{method,...(body===undefined?{}:{body:JSON.stringify(body)})}),actor) as T;
   }
@@ -32,7 +32,7 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
   await db.setting.create({data:{key:'simple:worker',value:{at:Date.now(),ready:true}}});
   const activate=async(enabled=true)=>{await db.setting.update({where:{key:'simple:worker'},data:{value:{at:Date.now(),ready:true}}});return call<FollowupRule>([rule.id,'enabled'],'PUT',{enabled});};
   if(active)await activate();
-  const event=(values:Partial<IncomingWhatsAppMessage>={}):IncomingWhatsAppMessage=>({accountId:sender.id,messageId:crypto.randomUUID(),from:'+919800000001',name:'Yash Patne',body:'Hello! Can I get more information?',timestamp:Date.now(),receivedAt:Date.now(),hasMedia:false,ad:{id:'ad-42',title:'Instagram ad',sourceUrl:'https://www.instagram.com/p/ad-42/'},...values});
+  const event=(values:Partial<IncomingWhatsAppMessage>={}):IncomingWhatsAppMessage=>({accountId:sender.id,messageId:crypto.randomUUID(),from:'+919800000001',name:'Yash Patne',body:'Hello! Can I get more information?',timestamp:Date.now(),receivedAt:Date.now(),hasMedia:false,ad:{id:'ad-42',title:'Instagram ad',sourceUrl:'https://www.instagram.com/p/ad-42/'},triggerMessage:Object.hasOwn(values,'ad')&&!values.ad?undefined:config.triggerMessage,...values});
   const incoming=async(values:Partial<IncomingWhatsAppMessage>={})=>{const value=event(values);await receiveFollowupMessage(value);return value;};
   const conversation=async(phone='+919800000001')=>db.whatsAppFollowupConversation.findFirstOrThrow({where:{ruleId:rule.id,phone},orderBy:{startedAt:'desc'}});
   const detail=async(id:string)=>call<FollowupConversationDetail>(['conversations',id]);
@@ -62,6 +62,89 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 // left at the previous page without assuming test-created identifiers sort last.
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
 const choiceQuestions=[{id:'budget',text:'What is your budget?',options:['Under 50 lakh','50–75 lakh','Above 75 lakh']},{id:'city',text:'Which city are you looking in?'}];
+
+describe('automatic ad message routing',()=>{
+  const resortTrigger='Thank you for your Stay booking At resort enquiry with Shubhkadam Resorts! 🌿 Please share your travel dates and number of guests.';
+  const greeting=(triggerMessage:string,values:Partial<IncomingWhatsAppMessage>={}):Partial<IncomingWhatsAppMessage>=>({source:'AUTO_GREETING',triggerMessage,body:'',ad:undefined,...values});
+
+  it('requires a unique automatic message when saving and preserves old flows for editing',async()=>{
+    const f=await fixture({},false);
+    for(const triggerMessage of ['', ' \n ', undefined, 'x'.repeat(2001)])await expect(f.call([],'POST',{...f.config,triggerMessage})).rejects.toBeDefined();
+    await expect(f.call([],'POST',{...f.config,triggerMessage:f.config.triggerMessage!.replaceAll(' ','\n ')})).rejects.toMatchObject({status:409});
+    const other=await f.call<FollowupRule>([],'POST',{...f.config,name:'Resort stay',triggerMessage:resortTrigger});
+    expect(other).toMatchObject({accountId:f.sender.id,enabled:false,triggerMessage:resortTrigger});
+    await expect(f.call([other.id],'PUT',{...f.config,name:other.name})).rejects.toMatchObject({status:409});
+    const {triggerMessage:unused,...legacy}=f.config;
+    void unused;
+    await db.whatsAppFollowupRule.update({where:{id:f.rule.id},data:{config:legacy}});
+    expect((await f.call<FollowupState>([])).rules.find(rule=>rule.id===f.rule.id)?.triggerMessage).toBe('');
+    await expect(f.activate()).rejects.toMatchObject({status:400});
+  });
+
+  it('starts only the matching active flow on a shared WhatsApp number and keeps the source greeting out of answers',async()=>{
+    const f=await fixture();
+    const resort=await f.call<FollowupRule>([],'POST',{...f.config,name:'Resort stay',fallbackProject:'Shubhkadam Resorts',triggerMessage:resortTrigger});
+    await f.call([resort.id,'enabled'],'PUT',{enabled:true});advance();
+    await f.incoming(greeting(resortTrigger,{from:'+919800000002'}));
+    const lead=await db.whatsAppFollowupConversation.findFirstOrThrow({where:{phone:'+919800000002'}});
+    expect(lead).toMatchObject({ruleId:resort.id,project:'Shubhkadam Resorts',status:'ASKING',answers:[]});
+    await f.incoming(greeting(f.config.triggerMessage!));
+    expect((await f.conversation()).ruleId).toBe(f.rule.id);
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    const detail=await f.detail(lead.id);
+    expect(detail.messages).toContainEqual(expect.objectContaining({direction:'OUT',kind:'AUTO_GREETING',body:resortTrigger}));
+    await f.dispatch('GREETING',lead.id);await f.dispatch('QUESTION',lead.id,0);
+    const count=await db.whatsAppFollowupMessage.count();
+    await f.incoming(greeting(f.config.triggerMessage!,{from:lead.phone}));
+    await f.incoming(greeting(resortTrigger,{from:lead.phone}));
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    expect(await db.whatsAppFollowupMessage.count()).toBe(count);
+    expect((await db.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:lead.id}})).answers).toEqual([]);
+    // WhatsApp can retain the original greeting field on a real client reply.
+    await f.reply('Five guests',lead.phone,{triggerMessage:resortTrigger});
+    expect(await db.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:lead.id}})).toMatchObject({ruleId:resort.id,questionIndex:1,answers:[expect.objectContaining({answer:'Five guests'})]});
+  });
+
+  it('ignores missing, mismatched, partial and inactive messages even when ad metadata matches',async()=>{
+    const f=await fixture({triggerMessage:resortTrigger});advance();
+    for(const triggerMessage of [undefined,'Other resort enquiry',resortTrigger.slice(0,-1),resortTrigger.toLowerCase(),`Prefix ${resortTrigger}`])await f.incoming({triggerMessage});
+    await f.incoming({body:resortTrigger,triggerMessage:undefined});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);expect(await db.whatsAppFollowupIncoming.count()).toBe(0);expect(await db.job.count()).toBe(0);
+    await f.activate(false);await f.incoming(greeting(resortTrigger));
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await f.activate();advance();
+    await f.incoming(greeting(resortTrigger.replaceAll(' ',' \n ')));
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+  });
+
+  it('deduplicates simultaneous greetings and respects activation time, account ownership and opt-out across flows',async()=>{
+    const f=await fixture();advance();
+    await f.incoming(greeting(f.config.triggerMessage!,{timestamp:start-60000}));
+    await f.incoming(greeting(f.config.triggerMessage!,{timestamp:Date.now()-16*60000}));
+    await f.incoming(greeting(f.config.triggerMessage!,{accountId:f.foreignSender.id}));
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    const event=f.event(greeting(f.config.triggerMessage!));
+    await Promise.all([receiveFollowupMessage(event),receiveFollowupMessage(event),f.incoming(greeting(f.config.triggerMessage!))]);
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);expect(await db.whatsAppFollowupIncoming.count()).toBe(1);expect(await db.whatsAppFollowupMessage.count()).toBe(2);
+    await f.reply('STOP');
+    const resort=await f.call<FollowupRule>([],'POST',{...f.config,name:'Resort stay',triggerMessage:resortTrigger});
+    await f.call([resort.id,'enabled'],'PUT',{enabled:true});advance(25*60*60000);
+    await f.incoming(greeting(resortTrigger));
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);expect((await f.conversation()).status).toBe('OPTED_OUT');
+  });
+
+  it('does not enroll legacy flows without a saved message or guess between multiple test flows',async()=>{
+    const f=await fixture();
+    await db.whatsAppFollowupRule.update({where:{id:f.rule.id},data:{config:{...f.config,triggerMessage:''}}});advance();
+    await f.incoming();expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await f.call([f.rule.id],'PUT',{...f.config,testMode:true});
+    const other=await f.call<FollowupRule>([],'POST',{...f.config,name:'Resort',triggerMessage:resortTrigger,testMode:true});
+    await f.call([other.id,'enabled'],'PUT',{enabled:true});advance();
+    await f.incoming({ad:undefined});expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await f.incoming(greeting('Unmatched greeting'));expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await f.incoming(greeting(resortTrigger));expect(await db.whatsAppFollowupConversation.findFirstOrThrow()).toMatchObject({ruleId:other.id});
+  });
+});
 
 describe('multiple-choice WhatsApp questionnaires',()=>{
   it('validates choices and preserves the existing text-only contract',async()=>{
@@ -372,7 +455,7 @@ describe('WhatsApp lead questionnaires',()=>{
     expect(await db.whatsAppFollowupIncoming.count()).toBe(0);
   });
 
-  it('requires a ready worker and connected account to activate and keeps one flow per account',async()=>{
+  it('requires a ready worker and connected account to activate and unique messages per account',async()=>{
     const f=await fixture({},false);
     await db.setting.delete({where:{key:'simple:worker'}});
     await expect(f.call([f.rule.id,'enabled'],'PUT',{enabled:true})).rejects.toMatchObject({code:'WHATSAPP_WORKER_OFFLINE'});

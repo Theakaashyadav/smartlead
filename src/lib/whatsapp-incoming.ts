@@ -7,6 +7,7 @@ type RecordValue=Record<string,unknown>;
 type IncomingOptions={
   receivedAt?:number;
   resolvePhone?:(jid:string)=>Promise<string|null|undefined>;
+  resolveName?:(jid:string)=>Promise<string|null|undefined>;
   contactName?:(phone:string)=>string|undefined;
   isActive?:()=>boolean;
   ownJids?:string[];
@@ -23,6 +24,26 @@ type AdContext={accountId:string;phone:string;ad:NonNullable<IncomingWhatsAppMes
 const adContexts=new Map<string,AdContext>();
 const adWaiters=new Map<string,Set<(ad:IncomingWhatsAppMessage['ad'])=>void>>();
 const contextKey=(accountId:string,phone:string)=>JSON.stringify([accountId,phone]);
+const recentNames=new Map<string,{name:string;expiresAt:number}>();
+
+function rememberName(accountId:string,phone:string,value:string|null){
+  if(!value)return;
+  const now=Date.now();
+  for(const [key,entry] of recentNames)if(entry.expiresAt<=now)recentNames.delete(key);
+  recentNames.set(contextKey(accountId,phone),{name:value,expiresAt:now+AD_CONTEXT_TTL_MS});
+  while(recentNames.size>MAX_AD_CONTEXTS)recentNames.delete(recentNames.keys().next().value!);
+}
+
+async function greetingName(accountId:string,phone:string,remote:string,options:IncomingOptions){
+  const saved=recentNames.get(contextKey(accountId,phone));
+  const known=displayName(phone,options.contactName?.(phone),saved&&saved.expiresAt>Date.now()?saved.name:null);
+  if(known||!options.resolveName)return known;
+  return displayName(phone,await boundedLookup(()=>options.resolveName!(remote)));
+}
+
+function ownRecipient(phone:string,remote:string,options:IncomingOptions){
+  return options.ownJids?.some(jid=>jid===remote||incomingPhoneFromJid(jid)===phone)===true;
+}
 
 function cachedAd(accountId:string,phone:string):IncomingWhatsAppMessage['ad']{
   const key=contextKey(accountId,phone),entry=adContexts.get(key);
@@ -44,6 +65,7 @@ function rememberAd(accountId:string,phone:string,ad:NonNullable<IncomingWhatsAp
 
 export function clearIncomingAdContext(accountId?:string){
   for(const [key,entry] of adContexts)if(accountId===undefined||entry.accountId===accountId)adContexts.delete(key);
+  for(const key of recentNames.keys())if(accountId===undefined||JSON.parse(key)[0]===accountId)recentNames.delete(key);
   for(const [key,waiters] of adWaiters){
     if(accountId!==undefined&&JSON.parse(key)[0]!==accountId)continue;
     for(const resolve of [...waiters])resolve(undefined);
@@ -162,6 +184,23 @@ function automatedGreeting(contextValue:unknown,body:string){
     ||!!body&&text(details.greetingMessageBody)===body;
 }
 
+function contextTriggerMessage(contextValue:unknown,explicitCtwa=false):string|undefined{
+  const context=object(contextValue),external=object(context.externalAdReply),referral=object(context.referral);
+  if(!adFromContext(context,explicitCtwa))return;
+  const details=Object.keys(external).length?external:Object.keys(referral).length?referral:context;
+  // Ad copy and titles are not the automated message sent by the business.
+  return text(details.greetingMessageBody||context.greetingMessageBody,8000)||undefined;
+}
+
+function contentTriggerMessage(content:RecordValue,depth=0):string|undefined{
+  for(const value of [content,...Object.values(content)]){
+    const context=object(object(value).contextInfo);
+    const trigger=contextTriggerMessage(context);
+    if(trigger)return trigger;
+    if(depth<2&&context.quotedMessage){const quoted=contentTriggerMessage(object(context.quotedMessage),depth+1);if(quoted)return quoted;}
+  }
+}
+
 function contentAd(content:RecordValue,depth=0,automatedBody?:string):IncomingWhatsAppMessage['ad']{
   for(const value of [content,...Object.values(content)]){
     const node=object(value);
@@ -218,6 +257,7 @@ export async function normalizeSocketIncomingMessage(accountId:string,value:unkn
   let from=incomingPhoneFromJid(remote)||incomingPhoneFromJid(key.remoteJidAlt);
   if(!from&&remote.endsWith('@lid')&&options.resolvePhone)from=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!from)return null;
+  rememberName(accountId,from,displayName(from,options.contactName?.(from),message.pushName));
   if(isPoll){
     const parent=object(poll.pollCreationMessageKey),vote=object(poll.vote),parentId=identifier(parent.id);
     if(parent.fromMe!==true||!parentId||!(vote.encPayload instanceof Uint8Array)||!(vote.encIv instanceof Uint8Array)||vote.encPayload.length<16||vote.encIv.length!==12)return null;
@@ -232,7 +272,8 @@ export async function normalizeSocketIncomingMessage(accountId:string,value:unkn
   }
   if(!body&&!hasMedia)return null;
   const ad=explicitAd||cachedAd(accountId,from);
-  return {accountId,messageId,from,name:displayName(from,options.contactName?.(from),message.pushName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{})};
+  const triggerMessage=contentTriggerMessage(content);
+  return {accountId,messageId,from,name:displayName(from,options.contactName?.(from),message.pushName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{}),...(triggerMessage?{triggerMessage}:{})};
 }
 
 export async function normalizeWebIncomingMessage(accountId:string,value:unknown,options:IncomingOptions={}):Promise<IncomingWhatsAppMessage|null>{
@@ -249,7 +290,9 @@ export async function normalizeWebIncomingMessage(accountId:string,value:unknown
   if(!from&&remote.endsWith('@lid')&&options.resolvePhone)from=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
   if(!from)return null;
   let contact:RecordValue={};
+  rememberName(accountId,from,displayName(from,options.contactName?.(from),raw.notifyName));
   if(typeof message.getContact==='function')contact=object(await boundedLookup(()=>(message.getContact as ()=>Promise<unknown>).call(value)));
+  rememberName(accountId,from,displayName(from,contact.name,contact.pushname,contact.verifiedName,raw.notifyName));
   const body=text(message.body||message.selectedButtonId||message.selectedRowId),hasMedia=message.hasMedia===true||['location','vcard','multi_vcard'].includes(text(message.type));
   const explicitAd=adFromContext(raw.ctwaContext,true)||adFromContext({referral:raw.referral})||adFromContext(raw.contextInfo)||adFromContext(raw.linkPreview)||contentAd(raw);
   if(explicitAd){
@@ -258,7 +301,8 @@ export async function normalizeWebIncomingMessage(accountId:string,value:unknown
   }
   if(!body&&!hasMedia)return null;
   const ad=explicitAd||cachedAd(accountId,from);
-  return {accountId,messageId,from,name:displayName(from,contact.name,contact.pushname,contact.verifiedName,raw.notifyName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{})};
+  const triggerMessage=contextTriggerMessage(raw.ctwaContext,true)||contextTriggerMessage({referral:raw.referral})||contextTriggerMessage(raw.contextInfo)||contentTriggerMessage(raw);
+  return {accountId,messageId,from,name:displayName(from,contact.name,contact.pushname,contact.verifiedName,raw.notifyName),body,timestamp:sentAt,receivedAt:options.receivedAt??Date.now(),hasMedia,...(ad?{ad}:{}),...(triggerMessage?{triggerMessage}:{})};
 }
 
 async function captureSocketAd(accountId:string,value:unknown,options:IncomingOptions,onlyAutomatic:boolean):Promise<boolean>{
@@ -270,13 +314,19 @@ async function captureSocketAd(accountId:string,value:unknown,options:IncomingOp
   const automated=!!contentAd(content,0,messageBody(content));
   const ad=contentAd(content);
   if(onlyAutomatic&&!automated)return false;
-  if(!ad)return false;
+  const body=text(content.conversation||object(content.extendedTextMessage).text);
+  const receivedAt=options.receivedAt??Date.now();
+  // Some Business greetings omit ad flags. The workflow still requires this
+  // exact text to match an active rule before it can start a conversation.
+  const liveGreeting=!onlyAutomatic&&key.fromMe===true&&!options.history&&!!body&&Math.min(sentAt,receivedAt)>Date.now()-AD_CONTEXT_TTL_MS;
+  if(!ad&&!liveGreeting)return false;
   let phone=incomingPhoneFromJid(remote)||incomingPhoneFromJid(key.remoteJidAlt);
   if(!phone&&remote.endsWith('@lid')&&options.resolvePhone)phone=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
-  if(!phone||options.isActive&&!options.isActive())return false;
+  if(!phone||ownRecipient(phone,remote,options)||options.isActive&&!options.isActive())return false;
   const sourceKind=options.history?'HISTORY':key.fromMe?(automated?'AUTO_GREETING':'CARD'):'INCOMING';
-  const remembered=!options.history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
-  await recordAd({accountId,phone,ad,providerMessageId:`socket:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(phone,options.contactName?.(phone),key.fromMe?null:message.pushName),sourceKind});
+  const remembered=!!ad&&!options.history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,receivedAt);
+  if(ad)await recordAd({accountId,phone,ad,providerMessageId:`socket:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt,name:displayName(phone,options.contactName?.(phone),key.fromMe?null:message.pushName),sourceKind});
+  if(liveGreeting)await persistIncomingMessage({accountId,messageId,from:phone,name:await greetingName(accountId,phone,remote,options),body:'',triggerMessage:body,source:'AUTO_GREETING',timestamp:sentAt,receivedAt,hasMedia:false,...(ad?{ad}:{})},options.isActive||(()=>true));
   return onlyAutomatic?remembered:true;
 }
 
@@ -301,13 +351,16 @@ async function captureWebAd(accountId:string,value:unknown,options:IncomingOptio
     }
   }
   if(!ad&&!onlyAutomatic){ad=contentAd(raw);automated=!!contentAd(raw,0,body);}
-  if(!ad)return false;
+  const receivedAt=options.receivedAt??Date.now();
+  const liveGreeting=!onlyAutomatic&&fromMe&&!history&&message.type==='chat'&&!!body&&Math.min(sentAt,receivedAt)>Date.now()-AD_CONTEXT_TTL_MS;
+  if(!ad&&!liveGreeting)return false;
   let phone=incomingPhoneFromJid(remote);
   if(!phone&&remote.endsWith('@lid')&&options.resolvePhone)phone=incomingPhoneFromJid(await boundedLookup(()=>options.resolvePhone!(remote)));
-  if(!phone||options.isActive&&!options.isActive())return false;
+  if(!phone||ownRecipient(phone,remote,options)||options.isActive&&!options.isActive())return false;
   const sourceKind=history?'HISTORY':fromMe?(automated?'AUTO_GREETING':'CARD'):'INCOMING';
-  const remembered=!history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,options.receivedAt??Date.now());
-  await recordAd({accountId,phone,ad,providerMessageId:identifier(id._serialized||id.$1)||`browser:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt:options.receivedAt??Date.now(),name:displayName(phone,options.contactName?.(phone),fromMe?null:raw.notifyName),sourceKind});
+  const remembered=!!ad&&!history&&sourceKind!=='CARD'&&rememberAd(accountId,phone,ad,sentAt,receivedAt);
+  if(ad)await recordAd({accountId,phone,ad,providerMessageId:identifier(id._serialized||id.$1)||`browser:${accountId}:${messageId}`,sourceTimestamp:sentAt,receivedAt,name:displayName(phone,options.contactName?.(phone),fromMe?null:raw.notifyName),sourceKind});
+  if(liveGreeting)await persistIncomingMessage({accountId,messageId:identifier(id.id)||messageId,from:phone,name:await greetingName(accountId,phone,remote,options),body:'',triggerMessage:body,source:'AUTO_GREETING',timestamp:sentAt,receivedAt,hasMedia:false,...(ad?{ad}:{})},options.isActive||(()=>true));
   return onlyAutomatic?remembered:true;
 }
 
@@ -344,7 +397,7 @@ export async function normalizeWebPollVote(accountId:string,value:unknown,option
 // while these event handlers are installed by the same provider modules.
 export async function persistIncomingMessage(event:IncomingWhatsAppMessage,isActive:()=>boolean){
   if(!isActive())return;
-  if(!event.choice)event=await associateIncomingAd(event);
+  if(!event.choice&&event.source!=='AUTO_GREETING')event=await associateIncomingAd(event);
   if(!isActive())return;
   const {receiveFollowupMessage}=await import('./whatsapp-followup');
   // The workflow deduplicates the original stanza ID. A lost database response
@@ -361,11 +414,13 @@ export function attachWebIncomingMessages(accountId:string,client:import('whatsa
   incomingWebClients.add(client);
   let incoming=Promise.resolve();
   const resolvePhone=async(jid:string)=>{const mappings=await client.getContactLidAndPhone([jid]);return mappings.find(mapping=>mapping.lid===jid)?.pn;};
+  const resolveName=typeof client.getContactById==='function'?async(jid:string)=>{const contact=await client.getContactById(jid);return contact.name||contact.pushname;}:undefined;
   client.on('message_create',message=>{
     const receivedAt=Date.now();
     if(!isActive())return;
     if(message.type==='poll_creation')incoming=incoming.then(async()=>{if(isActive())await captureWebFollowupPoll(accountId,message,{receivedAt,resolvePhone,isActive});}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_poll_capture_failed',transport:'browser'}));});
-    void captureWebAdMetadata(accountId,message,{receivedAt,resolvePhone,isActive}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'browser'}));});
+    const ownJids=[client.info?.wid?._serialized].filter((jid):jid is string=>!!jid);
+    void captureWebAdMetadata(accountId,message,{receivedAt,resolvePhone,resolveName,isActive,ownJids}).catch(()=>{console.error(JSON.stringify({event:'whatsapp_ad_context_capture_failed',transport:'browser'}));});
   });
   client.on('message',message=>{
     const receivedAt=Date.now();

@@ -38,7 +38,7 @@ describe('local WhatsApp creative text recognition',()=>{
     expect(detail.purpose).toMatch(/GREEN\s+VISTA/i);expect(detail.ad.purposeSource).toBe('IMAGE_TEXT');
     expect(await db.whatsAppFollowupConversation.count({where:{senderId:sender.id}})).toBe(0);
     expect(await db.whatsAppFollowupMessage.count({where:{senderId:sender.id}})).toBe(0);
-    expect(await db.whatsAppFollowupRule.findUniqueOrThrow({where:{senderId:sender.id}})).toMatchObject({enabled:false});
+    expect(await db.whatsAppFollowupRule.findFirstOrThrow({where:{senderId:sender.id}})).toMatchObject({enabled:false});
   });
 
   it('does not invent a purpose from missing images, SVG markup, or oversized raster dimensions',async()=>{

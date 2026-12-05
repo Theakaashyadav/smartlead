@@ -387,7 +387,7 @@ model RateLimit {
 model WhatsAppFollowupRule {
   id String @id  @default(cuid())
   organizationId String
-  senderId String @unique
+  senderId String
   name String
   enabled Boolean @default(false)
   activatedAt DateTime?
@@ -396,6 +396,7 @@ model WhatsAppFollowupRule {
   version Int @default(1)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  @@index([senderId])
   @@index([organizationId, createdAt])
 
 }
@@ -426,6 +427,7 @@ model WhatsAppFollowupConversation {
   updatedAt DateTime @updatedAt
   @@index([organizationId, startedAt])
   @@index([ruleId, phone, startedAt])
+  @@index([senderId, phone, startedAt])
   @@index([status, updatedAt])
 
 }

@@ -431,7 +431,7 @@ CREATE TABLE IF NOT EXISTS "WhatsAppFollowupRule" (
  "config" JSONB NOT NULL, "cursor" INTEGER NOT NULL DEFAULT 0, "version" INTEGER NOT NULL DEFAULT 1,
  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE UNIQUE INDEX IF NOT EXISTS "WhatsAppFollowupRule_senderId_key" ON "WhatsAppFollowupRule"("senderId");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupRule_senderId_idx" ON "WhatsAppFollowupRule"("senderId");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupRule_organizationId_createdAt_idx" ON "WhatsAppFollowupRule"("organizationId","createdAt");
 CREATE TABLE IF NOT EXISTS "WhatsAppFollowupConversation" (
  "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "ruleId" TEXT NOT NULL, "senderId" TEXT NOT NULL,
@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS "WhatsAppFollowupConversation" (
 );
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_organizationId_startedAt_idx" ON "WhatsAppFollowupConversation"("organizationId","startedAt");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_ruleId_phone_startedAt_idx" ON "WhatsAppFollowupConversation"("ruleId","phone","startedAt");
+CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_senderId_phone_startedAt_idx" ON "WhatsAppFollowupConversation"("senderId","phone","startedAt");
 CREATE INDEX IF NOT EXISTS "WhatsAppFollowupConversation_status_updatedAt_idx" ON "WhatsAppFollowupConversation"("status","updatedAt");
 CREATE TABLE IF NOT EXISTS "WhatsAppFollowupIncoming" (
  "id" TEXT NOT NULL PRIMARY KEY, "organizationId" TEXT NOT NULL, "conversationId" TEXT NOT NULL,

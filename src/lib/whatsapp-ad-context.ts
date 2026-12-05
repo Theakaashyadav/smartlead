@@ -137,8 +137,13 @@ export async function whatsappAdContextAction(path:string[],request:Request,orga
     const where={organizationId,expiresAt:{gt:new Date()},...(params.get('accountId')?{senderId:params.get('accountId')!}:{})};
     const [rows,total]=await Promise.all([db.whatsAppAdContext.findMany({where,orderBy:{receivedAt:'desc'},skip:(page-1)*25,take:25}),db.whatsAppAdContext.count({where})]);
     const rules=await db.whatsAppFollowupRule.findMany({where:{organizationId,senderId:{in:rows.map(row=>row.senderId)}}});
-    return {contexts:rows.map(row=>publicContext(row,false,rules.find(rule=>rule.senderId===row.senderId)?.config as unknown as FollowupConfig|undefined)),total,page,pageSize:25};
+    return {contexts:rows.map(row=>{
+      const accountRules=rules.filter(rule=>rule.senderId===row.senderId);
+      // Ad cards belong to an account, while mappings belong to a flow. Until
+      // a greeting identifies its flow, multiple configurations are ambiguous.
+      return publicContext(row,false,accountRules.length===1?accountRules[0].config as unknown as FollowupConfig:undefined);
+    }),total,page,pageSize:25};
   }
-  if(path.length===2){const row=await db.whatsAppAdContext.findFirst({where:{id:path[1],organizationId,expiresAt:{gt:new Date()}}});if(!row)throw new AppError(404,'Ad context not found.');const rule=await db.whatsAppFollowupRule.findFirst({where:{organizationId,senderId:row.senderId}});return publicContext(row,true,rule?.config as unknown as FollowupConfig|undefined);}
+  if(path.length===2){const row=await db.whatsAppAdContext.findFirst({where:{id:path[1],organizationId,expiresAt:{gt:new Date()}}});if(!row)throw new AppError(404,'Ad context not found.');const rules=await db.whatsAppFollowupRule.findMany({where:{organizationId,senderId:row.senderId},select:{config:true},take:2});return publicContext(row,true,rules.length===1?rules[0].config as unknown as FollowupConfig:undefined);}
   throw new AppError(404,'Ad context endpoint not found.');
 }

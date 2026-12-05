@@ -10,7 +10,7 @@ const contacts={
   [accounts[1].id]:[{name:'Branch team',phone:'120363222222222222@g.us',kind:'group'},{name:'Branch executive',phone:'+919876543213'},{name:'Branch owner',phone:'+919876543214'}],
 };
 const iso=()=>new Date().toISOString();
-const config=(accountId=accounts[0].id):FollowupConfig=>({accountId,name:'Property ad follow-up',fallbackProject:'Noida Studios',greeting:'Hello {name}, thank you for asking about {project}.',completionMessage:'Thank you. Our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'location',text:'Which location do you prefer?'}],sendTiming:'AFTER_ANSWERS',recipients:[{...contacts[accountId][0],leadCount:1}],executiveNotificationPhone:contacts[accountId][1].phone,notificationPhone:contacts[accountId][2].phone,adMappings:[],reminderAfterMinutes:30,maxReminders:0,testMode:false});
+const config=(accountId=accounts[0].id):FollowupConfig=>({accountId,name:'Property ad follow-up',fallbackProject:'Noida Studios',triggerMessage:'Thank you for your Noida Studios enquiry! Please share your requirements.',greeting:'Hello {name}, thank you for asking about {project}.',completionMessage:'Thank you. Our team will contact you.',questions:[{id:'budget',text:'What is your budget?'},{id:'location',text:'Which location do you prefer?'}],sendTiming:'AFTER_ANSWERS',recipients:[{...contacts[accountId][0],leadCount:1}],executiveNotificationPhone:contacts[accountId][1].phone,notificationPhone:contacts[accountId][2].phone,adMappings:[],reminderAfterMinutes:30,maxReminders:0,testMode:false});
 const rule=(enabled=false):FollowupRule=>({...config(),id:'saved-flow',enabled,activatedAt:enabled?iso():null,createdAt:iso(),updatedAt:iso(),conversationCount:0});
 
 function conversation(id:string,name:string,status:FollowupConversation['status']):FollowupConversationDetail{
@@ -84,13 +84,14 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   await page.setViewportSize({width:390,height:844});const f=await workspace(page);await page.goto('/dashboard');
   await page.getByRole('link',{name:'Follow-ups',exact:true}).click();await expect(page).toHaveURL(/\/whatsapp-followups$/);
   await expect(page.getByRole('heading',{name:'WhatsApp lead follow-ups',exact:true})).toBeVisible();
-  await expect(page.getByText('With Test mode off, new individual chats require Meta or Instagram ad information.',{exact:false})).toBeVisible();
+  await expect(page.getByText('unmatched leads receive no follow-up.',{exact:false})).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
   await expect(dialog).toContainText('New flows are saved paused.');
   await dialog.getByLabel('Follow-up name',{exact:true}).fill('Branch property enquiries');
   await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[1].id);
   await dialog.getByLabel('Fallback project name').fill('Branch Residences');
+  await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your Branch Residences enquiry! Please share your requirements.');
   await dialog.getByRole('button',{name:'Add ad mapping',exact:true}).click();
   await dialog.getByLabel('Ad match 1',{exact:true}).fill('branch-ad-42');await dialog.getByLabel('Project for ad 1',{exact:true}).fill('Riverside Homes');
   await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
@@ -114,7 +115,7 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.screenshot({path:test.info().outputPath('followup-editor-mobile.png'),fullPage:true});
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
-  expect(f.requests.created).toHaveLength(1);expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,name:'Branch property enquiries',fallbackProject:'Branch Residences',sendTiming:'AFTER_ANSWERS',questions:[{text:'What is your budget?'},{text:'Which location do you prefer?'}],recipients:[{name:'Branch team',phone:contacts[accounts[1].id][0].phone,leadCount:2}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone,adMappings:[{match:'branch-ad-42',project:'Riverside Homes'}],maxReminders:2,reminderAfterMinutes:30});
+  expect(f.requests.created).toHaveLength(1);expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,name:'Branch property enquiries',fallbackProject:'Branch Residences',triggerMessage:'Thank you for your Branch Residences enquiry! Please share your requirements.',sendTiming:'AFTER_ANSWERS',questions:[{text:'What is your budget?'},{text:'Which location do you prefer?'}],recipients:[{name:'Branch team',phone:contacts[accounts[1].id][0].phone,leadCount:2}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone,adMappings:[{match:'branch-ad-42',project:'Riverside Homes'}],maxReminders:2,reminderAfterMinutes:30});
   expect(new Set(f.requests.created[0].questions.map(question=>question.id)).size).toBe(2);expect(f.requests.created[0].testMode).toBe(false);
   expect(f.requests.created[0]).not.toHaveProperty('enabled');expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('status')).toContainText('saved paused');
@@ -128,6 +129,7 @@ test('immediate sharing previews only identity fields and edits do not activate 
   const f=await workspace(page,{rules:[rule()]});await page.goto('/whatsapp-followups');
   await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
   await expect(dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true})).toBeDisabled();
+  await expect(dialog.getByLabel('Ad automatic message to match',{exact:true})).toHaveValue(config().triggerMessage!);
   await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
   await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
   await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
@@ -136,6 +138,31 @@ test('immediate sharing previews only identity fields and edits do not activate 
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
   expect(f.requests.updated).toHaveLength(1);expect(f.requests.updated[0]).toMatchObject({accountId:accounts[0].id,sendTiming:'IMMEDIATE'});expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('button',{name:'Activate follow-up',exact:true})).toBeVisible();
+});
+
+test('creates another ad follow-up on an existing account and requires its automatic message',async({page})=>{
+  const f=await workspace(page,{rules:[rule(),{...rule(),id:'branch-flow',accountId:accounts[1].id}]});await page.goto('/whatsapp-followups');
+  await expect(page.getByRole('button',{name:'Create follow-up',exact:true})).toBeEnabled();
+  await expect(page.getByRole('article').first()).toContainText(config().triggerMessage!);
+  await page.getByRole('button',{name:'Create follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Follow-up name',{exact:true}).fill('Resort stay enquiries');
+  await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByLabel('Fallback project name').fill('Shubhkadam Resorts');
+  await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('   ');
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await expect(dialog.getByRole('alert')).toContainText('Paste the unique automatic message');
+  const trigger='Thank you for your Stay booking At resort enquiry with Shubhkadam Resorts! 🌿 Please share your travel dates and number of guests.';
+  await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill(trigger);
+  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await dialog.getByRole('textbox',{name:'Question 1',exact:true}).fill('What dates would you like to visit?');
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();
+  await dialog.getByRole('checkbox',{name:/Sales team/}).check();
+  await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await expect(dialog.locator('.wf-trigger')).toContainText(trigger);
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.created[0]).toMatchObject({accountId:accounts[0].id,triggerMessage:trigger});
+  expect(f.rules.filter(flow=>flow.accountId===accounts[0].id)).toHaveLength(2);
+  expect(f.requests.enabled).toEqual([]);
 });
 
 test('validates, reorders, and saves single-answer poll options while keeping text questions compatible',async({page})=>{
@@ -202,7 +229,7 @@ test('persists Test mode independently of activation and preserves it when editi
   await expect(page.getByRole('status')).toContainText('Follow-up activated in Test mode.');
   expect(f.requests.enabled).toEqual([{id:'saved-flow',enabled:true}]);
   await toggle.click();await expect(toggle).toHaveAttribute('aria-checked','false');await expect(toggle).toBeEnabled();
-  await expect(card).toContainText('Off starts only new Meta or Instagram ad enquiries.');await expect(card.getByText('Active',{exact:true})).toBeVisible();
+  await expect(card).toContainText('Off starts only new leads with a matching ad automatic message.');await expect(card.getByText('Active',{exact:true})).toBeVisible();
   expect(f.requests.testMode).toEqual([{id:'saved-flow',testMode:true},{id:'saved-flow',testMode:false}]);expect(f.requests.enabled).toEqual([{id:'saved-flow',enabled:true}]);
   await page.reload();await expect(toggle).toHaveAttribute('aria-checked','false');await expect(card.getByText('Active',{exact:true})).toBeVisible();
 });

@@ -9,6 +9,7 @@ export type WhatsAppAdContextDTO={
 export type IncomingWhatsAppMessage={
   accountId:string;messageId:string;from:string;name:string|null;body:string;
   timestamp:number;receivedAt?:number;hasMedia:boolean;
+  triggerMessage?:string;source?:'AUTO_GREETING';
   ad?:WhatsAppAdMetadata;
   choice?:{messageId:string;option:string};
 };
@@ -16,6 +17,7 @@ export type FollowupQuestion={id:string;text:string;options?:string[]};
 export type FollowupRecipient={name:string;phone:string;leadCount:number};
 export type FollowupConfig={
   accountId:string;name:string;fallbackProject:string;greeting:string;completionMessage:string;
+  triggerMessage?:string;
   testMode?:boolean;
   questions:FollowupQuestion[];sendTiming:'IMMEDIATE'|'AFTER_ANSWERS';
   recipients:FollowupRecipient[];executiveNotificationPhone:string|null;notificationPhone:string|null;
@@ -46,4 +48,6 @@ export type FollowupState={
 };
 export const FOLLOWUP_DEFAULT_GREETING='Hi {name}, thank you for your interest in {project}! I’ll ask a few quick questions so our team can help you.';
 export const FOLLOWUP_DEFAULT_COMPLETION='Thank you, {name}. Our team has your details and will be in touch shortly.';
+// Preserve wording, punctuation and emoji; tolerate WhatsApp line wrapping only.
+export const normalizeFollowupTrigger=(message:string)=>message.normalize('NFC').replace(/\s+/gu,' ').trim();
 export const FOLLOWUP_OPT_OUT_WORDS=['stop','unsubscribe','cancel','quit','end','stop messages','do not contact me','not interested','remove me','do not message me',"don't message me"];

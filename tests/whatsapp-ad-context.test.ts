@@ -23,7 +23,7 @@ async function fixture(){
   const second=await db.sender.create({data:{organizationId:user.organizationId,name:'Other linked account',provider:'WEB',status:'CONNECTED'}});
   const outside=await db.organization.create({data:{name:'Outside'}}),foreign=await db.user.create({data:{organizationId:outside.id,name:'Outside owner',role:'SUPER_ADMIN',passwordHash:'unused'}});
   const phone='+919800000777';
-  const config:FollowupConfig={accountId:sender.id,name:'Ads',fallbackProject:'Configured fallback',greeting:'Hello {name}',completionMessage:'Thanks',questions:[{id:'budget',text:'Your budget?'}],sendTiming:'AFTER_ANSWERS',recipients:[{name:'Team',phone:'+919876543211',leadCount:1}],executiveNotificationPhone:null,notificationPhone:null,adMappings:[],reminderAfterMinutes:30,maxReminders:0};
+  const config:FollowupConfig={accountId:sender.id,name:'Ads',triggerMessage:'Thank you for your property enquiry!',fallbackProject:'Configured fallback',greeting:'Hello {name}',completionMessage:'Thanks',questions:[{id:'budget',text:'Your budget?'}],sendTiming:'AFTER_ANSWERS',recipients:[{name:'Team',phone:'+919876543211',leadCount:1}],executiveNotificationPhone:null,notificationPhone:null,adMappings:[],reminderAfterMinutes:30,maxReminders:0};
   const call=<T=unknown>(path:string[],actor=user,query='')=>whatsappFollowupAction(path,'GET',new Request(`http://localhost/api/simple/whatsapp-followups${query}`),actor) as Promise<T>;
   const rule=await whatsappFollowupAction([],'POST',new Request('http://localhost/api/simple/whatsapp-followups',{method:'POST',body:JSON.stringify(config)}),user) as FollowupRule;
   const record=(ad:WhatsAppAdMetadata={id:'ad-777',title:'Instagram ad',thumbnail},extra:Partial<Parameters<typeof recordWhatsAppAdContext>[0]>={})=>recordWhatsAppAdContext({accountId:sender.id,phone,ad,providerMessageId:crypto.randomUUID(),sourceTimestamp:Date.now(),receivedAt:Date.now(),sourceKind:'AUTO_GREETING',name:'Lead Name',...extra});
@@ -71,17 +71,20 @@ describe('durable WhatsApp ad creative context',()=>{
     expect(JSON.parse(decrypt((await f.stored()).encryptedAd))).toMatchObject({id:'known',title:'Known project',thumbnail,sourceUrl:'https://www.instagram.com/p/known/'});
   });
 
-  it('allows only recent live context to associate a future inquiry; history and cards never start a flow',async()=>{
+  it('associates recent live creative context only after the configured greeting enrolls a lead',async()=>{
     const f=await fixture();await f.activate();await f.record(undefined,{sourceKind:'HISTORY'});await f.incoming();
     expect(await db.whatsAppFollowupConversation.count()).toBe(0);expect(await recentWhatsAppAdContext(f.sender.id,f.phone,start)).toBeUndefined();
     await f.record(undefined,{sourceKind:'CARD'});await f.incoming();expect(await db.whatsAppFollowupConversation.count()).toBe(0);
     vi.setSystemTime(start+1000);await f.record(undefined,{sourceKind:'AUTO_GREETING'});await f.incoming();
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await receiveFollowupMessage({accountId:f.sender.id,messageId:'matching-business-greeting',from:f.phone,name:'Lead Name',body:'',triggerMessage:f.config.triggerMessage,source:'AUTO_GREETING',hasMedia:false,timestamp:Date.now(),receivedAt:Date.now()});
     expect(await db.whatsAppFollowupConversation.count()).toBe(1);expect(await db.whatsAppFollowupMessage.count()).toBe(2);
+    expect((await db.whatsAppFollowupConversation.findFirstOrThrow()).ad).toMatchObject({id:'ad-777'});
     expect(await recentWhatsAppAdContext(f.sender.id,f.phone,start+16*60000+1000)).toBeUndefined();
   });
 
   it('enriches a matching unshared fallback lead after OCR without changing its questions, jobs, or routing',async()=>{
-    const f=await fixture();await f.activate();await receiveFollowupMessage({accountId:f.sender.id,messageId:'first',from:f.phone,name:'Lead Name',body:'Hi',hasMedia:false,timestamp:start,ad:{id:'ad-777',title:'Instagram ad'}});
+    const f=await fixture();await f.activate();await receiveFollowupMessage({accountId:f.sender.id,messageId:'first',triggerMessage:f.config.triggerMessage,from:f.phone,name:'Lead Name',body:'Hi',hasMedia:false,timestamp:start,ad:{id:'ad-777',title:'Instagram ad'}});
     const before=await db.whatsAppFollowupConversation.findFirstOrThrow({where:{senderId:f.sender.id}}),jobs=await db.job.count(),messages=await db.whatsAppFollowupMessage.count();
     await f.record();await maintainWhatsAppAdContexts();const after=await db.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:before.id}});
     expect(after).toMatchObject({project:'Sunrise Gardens',questionIndex:before.questionIndex,status:before.status,answers:before.answers,recipient:before.recipient});
@@ -91,7 +94,7 @@ describe('durable WhatsApp ad creative context',()=>{
   });
 
   it('never changes a shared project or mixes a different campaign into an existing conversation',async()=>{
-    const f=await fixture();await f.activate();await receiveFollowupMessage({accountId:f.sender.id,messageId:'first',from:f.phone,name:null,body:'Hi',hasMedia:false,timestamp:start,ad:{id:'original',title:'Instagram ad'}});
+    const f=await fixture();await f.activate();await receiveFollowupMessage({accountId:f.sender.id,messageId:'first',triggerMessage:f.config.triggerMessage,from:f.phone,name:null,body:'Hi',hasMedia:false,timestamp:start,ad:{id:'original',title:'Instagram ad'}});
     const conversation=await db.whatsAppFollowupConversation.findFirstOrThrow({where:{senderId:f.sender.id}});
     await db.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{forwardStatus:'SUBMITTED'}});
     await f.record({id:'original',title:'Better project name'});expect((await db.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:conversation.id}})).project).toBe(f.config.fallbackProject);
@@ -121,6 +124,16 @@ describe('durable WhatsApp ad creative context',()=>{
     expect(await f.call(['ad-contexts'],f.foreign)).toMatchObject({contexts:[],total:0});await expect(f.call(['ad-contexts',detail.id],f.foreign)).rejects.toMatchObject({status:404});
     expect(await f.call(['ad-contexts'],f.user,`?accountId=${f.second.id}`)).toMatchObject({contexts:[],total:0});
     const manager=await db.user.create({data:{organizationId:f.user.organizationId,name:'Manager',role:'MANAGER',passwordHash:'unused'}});await expect(f.call(['ad-contexts'],manager)).rejects.toMatchObject({status:403});
+  });
+
+  it('does not apply an arbitrary flow mapping to ad cards on an account with multiple flows',async()=>{
+    const f=await fixture();await f.record();
+    await db.whatsAppFollowupRule.update({where:{id:f.rule.id},data:{config:{...f.config,adMappings:[{match:'ad-777',project:'Stay development'}]}}});
+    await db.whatsAppFollowupRule.create({data:{organizationId:f.user.organizationId,senderId:f.sender.id,name:'Event enquiries',config:{...f.config,triggerMessage:'Thank you for your event enquiry',adMappings:[{match:'ad-777',project:'Event development'}]}}});
+    const list=await f.call<{contexts:WhatsAppAdContextDTO[]}>(['ad-contexts']);
+    expect(list.contexts).toHaveLength(1);expect(list.contexts[0].purpose).toBeNull();expect(list.contexts[0].ad).not.toHaveProperty('purposeSource');
+    const detail=await f.call<WhatsAppAdContextDTO>(['ad-contexts',list.contexts[0].id]);
+    expect(detail.purpose).toBeNull();expect(detail.ad).not.toHaveProperty('purposeSource');expect(detail.ad.thumbnail).toBe(thumbnail);
   });
 
   it('retains only safe image metadata and derives purpose from evidence rather than a generic greeting',()=>{

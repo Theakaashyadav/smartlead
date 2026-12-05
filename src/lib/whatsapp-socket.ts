@@ -441,7 +441,9 @@ async function open(session: Session) {
     const resolvePhone=async(jid:string)=>session.contactMappings.get(jid)||await socket!.signalRepository.lidMapping.getPNForLID(jid);
     // Inspect the entire live batch first: WhatsApp can emit the customer's
     // message before its own Meta automated greeting carrying the creative.
-    const adContexts=Promise.allSettled(event.messages.filter(message=>message.key.fromMe).map(message=>captureSocketAdMetadata(session.id,message,{receivedAt,resolvePhone,isActive:active,contactName:phone=>session.contacts.get(phone)?.name})));
+    const ownJids=[socket!.user?.id,socket!.user?.lid].filter((jid):jid is string=>!!jid);
+    const contactName=(phone:string)=>session.contacts.get(phone)?.name||event.messages.find(message=>!message.key.fromMe&&(phoneFromJid(message.key.remoteJid||'')===phone||phoneFromJid(message.key.remoteJidAlt||'')===phone))?.pushName||undefined;
+    const adContexts=Promise.allSettled(event.messages.filter(message=>message.key.fromMe).map(message=>captureSocketAdMetadata(session.id,message,{receivedAt,resolvePhone,isActive:active,ownJids,contactName})));
     session.incoming=session.incoming.then(async()=>{
       await adContexts;
       for(const message of event.messages){
