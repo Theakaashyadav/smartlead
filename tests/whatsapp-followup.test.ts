@@ -63,13 +63,73 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
 const choiceQuestions=[{id:'budget',text:'What is your budget?',options:['Under 50 lakh','50–75 lakh','Above 75 lakh']},{id:'city',text:'Which city are you looking in?'}];
 
+describe('sharing timing and optional questionnaires',()=>{
+  it('accepts immediate flows without questionnaire fields and ignores hidden invalid drafts',async()=>{
+    const f=await fixture({},false);
+    const immediate=await f.call<FollowupRule>([f.rule.id],'PUT',{...f.config,sendTiming:'IMMEDIATE',questions:undefined,greeting:undefined,completionMessage:undefined});
+    expect(immediate).toMatchObject({sendTiming:'IMMEDIATE',questions:[],greeting:'',completionMessage:'',maxReminders:0});
+    const created=await f.call<FollowupRule>([],'POST',{...f.config,triggerMessage:'Another unique automatic greeting',sendTiming:'IMMEDIATE',questions:[{id:'',text:'',options:['STOP']}],greeting:{invalid:true},completionMessage:'x'.repeat(2500),maxReminders:2,reminderAfterMinutes:0});
+    expect(created).toMatchObject({questions:[],greeting:'',completionMessage:'',maxReminders:0,reminderAfterMinutes:30});
+    for(const questions of [undefined,[]])await expect(f.call([f.rule.id],'PUT',{...f.config,sendTiming:'AFTER_ANSWERS',questions})).rejects.toMatchObject({name:'ZodError'});
+    await expect(f.call([f.rule.id],'PUT',{...f.config,sendTiming:'AFTER_ANSWERS',greeting:''})).rejects.toMatchObject({name:'ZodError'});
+    await expect(f.call([f.rule.id],'PUT',{...f.config,sendTiming:'AFTER_ANSWERS'})).resolves.toMatchObject({questions:f.config.questions});
+  });
+
+  it('completes immediate leads without customer messages, forwards once, and never schedules reminders',async()=>{
+    const f=await fixture({sendTiming:'IMMEDIATE',questions:[],greeting:'',maxReminders:2});advance();
+    const original=await f.incoming();const lead=await f.conversation();
+    expect(lead).toMatchObject({status:'COMPLETED',questionIndex:0,answers:[],forwardStatus:'QUEUED',completedAt:expect.any(Date),config:{questions:[],greeting:'',completionMessage:'',maxReminders:0}});
+    expect((await f.detail(lead.id)).questions).toEqual([]);
+    const outbox=await db.whatsAppFollowupMessage.findMany({where:{conversationId:lead.id}});
+    expect(outbox.map(message=>message.kind).sort()).toEqual(['EXECUTIVE','LEAD','OWNER']);
+    await receiveFollowupMessage(original);await f.reply('Just adding a detail');
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    expect(await db.whatsAppFollowupMessage.count()).toBe(3);
+    await expect(f.dispatch('OWNER')).rejects.toMatchObject({code:'PAUSED'});
+    await f.dispatch('LEAD');await f.dispatch('EXECUTIVE');await f.dispatch('OWNER');
+    expect(f.sent.map(message=>message.to)).toEqual(['+919876543219','+919876543216','+919876543217']);
+    expect(f.sent[0].body).toContain('Name: *Yash Patne*');expect(f.sent[0].body).not.toContain('Hello! Can I get more information?');
+    advance(6*60000);await maintain();
+    expect(await db.whatsAppFollowupMessage.count()).toBe(3);
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'SUBMITTED',answers:[]});
+    advance(25*60*60000);await f.incoming();
+    expect(await db.whatsAppFollowupConversation.count()).toBe(2);
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',answers:[]});
+  });
+
+  it('applies immediate mode to new leads after editing without replacing an existing questionnaire snapshot',async()=>{
+    const f=await fixture();const previous=await f.askFirst();const savedConfig=previous.config;
+    await f.call([f.rule.id],'PUT',{...f.config,sendTiming:'IMMEDIATE',questions:[]});
+    await f.reply('70 lakh');await f.dispatch('QUESTION',previous.id,1);await f.reply('Noida');
+    expect(await f.conversation()).toMatchObject({config:savedConfig,status:'COMPLETED',questionIndex:2,answers:[expect.objectContaining({answer:'70 lakh'}),expect.objectContaining({answer:'Noida'})]});
+    await f.incoming({from:'+919800000002'});
+    const direct=await f.conversation('+919800000002');
+    expect(direct).toMatchObject({status:'COMPLETED',config:{questions:[],sendTiming:'IMMEDIATE'},answers:[]});
+    expect((await db.whatsAppFollowupMessage.findMany({where:{conversationId:direct.id}})).map(message=>message.kind).sort()).toEqual(['EXECUTIVE','LEAD','OWNER']);
+  });
+
+  it('normalizes legacy immediate rules for new leads while retaining old immediate conversation questions',async()=>{
+    const f=await fixture({questions:choiceQuestions});const previous=await f.askFirst();const poll=await f.outgoing('QUESTION',previous.id,0);
+    const legacyConfig={...(previous.config as Record<string,unknown>),sendTiming:'IMMEDIATE'};
+    await db.whatsAppFollowupRule.update({where:{id:f.rule.id},data:{config:legacyConfig}});
+    await db.whatsAppFollowupConversation.update({where:{id:previous.id},data:{config:legacyConfig,forwardStatus:'SUBMITTED',recipient:{name:'Sales A',phone:'+919876543219'}}});
+    const state=await f.call<FollowupState>([]);
+    expect(state.rules[0]).toMatchObject({sendTiming:'IMMEDIATE',questions:[],greeting:'',maxReminders:0});
+    expect(state.conversations[0].questions).toHaveLength(2);
+    await f.reply('',undefined,{choice:{messageId:poll.providerMessageId!,option:'Under 50 lakh'}});await f.dispatch('QUESTION',previous.id,1);await f.reply('Noida');
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',questionIndex:2,answers:[expect.objectContaining({answer:'Under 50 lakh'}),expect.objectContaining({answer:'Noida'})]});
+    await f.incoming({from:'+919800000002'});
+    expect(await f.conversation('+919800000002')).toMatchObject({status:'COMPLETED',questionIndex:0,config:{questions:[],sendTiming:'IMMEDIATE'}});
+  });
+});
+
 describe('deleting WhatsApp follow-ups and incoming leads',()=>{
   it('deletes one lead, its incoming messages, outbox and follow-up jobs while preserving other records',async()=>{
     const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();
     const lead=await f.conversation(),messages=await db.whatsAppFollowupMessage.findMany({where:{conversationId:lead.id}});
     await f.incoming({from:'+919800000002'});const other=await f.conversation('+919800000002');
     const unrelated=await db.job.create({data:{organizationId:f.user.organizationId,type:'TEST_FLOW',entityId:messages[0].id,key:'unrelated-delete-test'}});
-    expect(messages).toHaveLength(5);
+    expect(messages).toHaveLength(3);
     await expect(f.call(['conversations',lead.id],'DELETE')).resolves.toMatchObject({deleted:true});
     expect(await db.whatsAppFollowupConversation.findUnique({where:{id:lead.id}})).toBeNull();
     expect(await db.whatsAppFollowupIncoming.count({where:{conversationId:lead.id}})).toBe(0);
@@ -655,20 +715,20 @@ describe('WhatsApp lead questionnaires',()=>{
     expect(recipients).toEqual(['+919876543219','+919876543219','+919876543218','+919876543219']);
   });
 
-  it('shares only basic details immediately even when greeting acceptance needs review',async()=>{
+  it('shares only basic details immediately and holds uncertain sharing without adding a questionnaire',async()=>{
     const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();
-    const lead=await f.conversation();const greeting=await f.outgoing('GREETING'),shared=await f.outgoing('LEAD');
+    const lead=await f.conversation(),shared=await f.outgoing('LEAD');
     expect(shared.dependsOnId).toBeNull();
     const body=decrypt(shared.encryptedBody);expect(body).toContain('Name: *Yash Patne*');expect(body).toContain(lead.phone);
     expect(body).not.toContain('What is your budget?');expect(body).not.toContain('Hello! Can I get more information?');
-    const ambiguous={sendMessage:vi.fn(async()=>{await assertFollowupSubmission(greeting.id,f.sender.id);throw new Error('Connection lost after submission');})} as unknown as WhatsAppProvider;
-    await dispatchFollowupMessage(greeting.id,f.user.organizationId,ambiguous);
-    expect(await f.conversation()).toMatchObject({status:'NEEDS_REVIEW'});
-    await dispatchFollowupMessage(shared.id,f.user.organizationId,f.provider);
-    expect(f.sent).toHaveLength(1);expect(f.sent[0].to).toBe('+919876543219');
-    expect(await f.conversation()).toMatchObject({status:'NEEDS_REVIEW',forwardStatus:'SUBMITTED'});
-    await dispatchFollowupMessage(greeting.id,f.user.organizationId,ambiguous);
+    const ambiguous={sendMessage:vi.fn(async()=>{await assertFollowupSubmission(shared.id,f.sender.id);throw new Error('Connection lost after submission');})} as unknown as WhatsAppProvider;
+    await dispatchFollowupMessage(shared.id,f.user.organizationId,ambiguous);
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'UNCERTAIN'});
+    await dispatchFollowupMessage(shared.id,f.user.organizationId,ambiguous);
     expect(ambiguous.sendMessage).toHaveBeenCalledOnce();
+    expect((await db.whatsAppFollowupMessage.findMany({where:{conversationId:lead.id}})).map(message=>message.kind).sort()).toEqual(['EXECUTIVE','LEAD','OWNER']);
+    await f.call(['messages',shared.id,'resolve'],'PUT',{resolution:'SENT'});
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'SUBMITTED'});
   });
 
   it('deduplicates repeated inquiry and answer identifiers and does not send an accepted outbox message again',async()=>{
@@ -714,7 +774,8 @@ describe('WhatsApp lead questionnaires',()=>{
   });
 
   it('honours STOP, cancels queued sends, and never automatically resumes an opted-out contact',async()=>{
-    const f=await fixture({sendTiming:'IMMEDIATE'});const lead=await f.askFirst();
+    const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();const lead=await f.conversation();
+    expect(lead.status).toBe('COMPLETED');
     await f.reply('STOP!');
     expect(await f.conversation()).toMatchObject({status:'OPTED_OUT'});
     expect(await db.whatsAppFollowupMessage.count({where:{conversationId:lead.id,status:'QUEUED'}})).toBe(0);
@@ -870,7 +931,7 @@ describe('WhatsApp lead questionnaires',()=>{
   });
 
   it('does not reactivate a contact who opts out while a question submission finishes',async()=>{
-    const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();await f.dispatch('GREETING');
+    const f=await fixture();advance();await f.incoming();await f.dispatch('GREETING');
     const question=await f.outgoing('QUESTION',undefined,0);
     const duringSubmission={sendMessage:async(input:SendInput)=>{
       await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);await f.reply('STOP');
@@ -879,8 +940,8 @@ describe('WhatsApp lead questionnaires',()=>{
     await dispatchFollowupMessage(question.id,f.user.organizationId,duringSubmission);
     expect(await f.conversation()).toMatchObject({status:'OPTED_OUT',answers:[]});
     expect(await db.whatsAppFollowupMessage.count({where:{status:'QUEUED'}})).toBe(0);
-    const shared=await f.outgoing('LEAD');expect(shared.status).toBe('CANCELLED');
-    await dispatchFollowupMessage(shared.id,f.user.organizationId,f.provider);expect(f.sent).toHaveLength(1);
+    expect(await db.whatsAppFollowupMessage.count({where:{kind:'LEAD'}})).toBe(0);
+    expect(f.sent).toHaveLength(1);
   });
 
   it('holds unknown submission outcomes without automatic retry and only retries after explicit confirmation',async()=>{
@@ -912,12 +973,12 @@ describe('WhatsApp lead questionnaires',()=>{
     expect(detail.messages.find(message=>message.id===question.id)).toMatchObject({status:'SUBMITTED',manuallyConfirmed:true});
   });
 
-  it('clears a resolved lead-sharing error while preserving a separate question review',async()=>{
+  it('clears a resolved immediate lead-sharing error without changing completion',async()=>{
     const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();const shared=await f.outgoing('LEAD');
     await dispatchFollowupMessage(shared.id,f.user.organizationId,{sendMessage:async()=>{throw new Error('Acceptance unknown');}} as unknown as WhatsAppProvider);
     expect(await f.conversation()).toMatchObject({forwardStatus:'UNCERTAIN',error:expect.any(String)});
     await f.call(['messages',shared.id,'resolve'],'PUT',{resolution:'SENT'});
-    expect(await f.conversation()).toMatchObject({forwardStatus:'SUBMITTED',error:null});
+    expect(await f.conversation()).toMatchObject({status:'COMPLETED',forwardStatus:'SUBMITTED',error:null});
   });
 
   it('marks interrupted submissions uncertain and honours account changes at the final provider guard',async()=>{

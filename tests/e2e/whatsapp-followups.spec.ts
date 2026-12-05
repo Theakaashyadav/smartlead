@@ -105,15 +105,15 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[1].id);
   await dialog.getByLabel('Fallback project name').fill('Branch Residences');
   await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your Branch Residences enquiry! Please share your requirements.');
-  await dialog.getByRole('button',{name:'Add ad mapping',exact:true}).click();
-  await dialog.getByLabel('Ad match 1',{exact:true}).fill('branch-ad-42');await dialog.getByLabel('Project for ad 1',{exact:true}).fill('Riverside Homes');
+  await expect(dialog.getByRole('heading',{name:'Match ads to project names',exact:true})).toHaveCount(0);
+  await expect(dialog.getByRole('button',{name:'Add ad mapping',exact:true})).toHaveCount(0);
+  await expect(dialog.getByRole('radio',{name:/After all questions are answered/})).toBeChecked();
   await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
   await dialog.getByLabel('Greeting message').fill('Welcome {name}! Thank you for asking about {project}.');
   await dialog.getByRole('textbox',{name:'Question 1',exact:true}).fill('Which location do you prefer?');
   await dialog.getByRole('button',{name:'Add question',exact:true}).click();await dialog.getByRole('textbox',{name:'Question 2',exact:true}).fill('What is your budget?');
   await dialog.getByRole('button',{name:'Move question 2 up',exact:true}).click();
   await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveValue('What is your budget?');
-  await expect(dialog.getByRole('radio',{name:/After all questions are answered/})).toBeChecked();
   await dialog.getByRole('checkbox',{name:'Remind the lead if they stop answering',exact:true}).check();
   await dialog.getByLabel('Reminder delay in minutes',{exact:true}).fill('30');await dialog.getByRole('combobox',{name:'Maximum reminders',exact:true}).selectOption('2');
   await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();
@@ -128,7 +128,7 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.screenshot({path:test.info().outputPath('followup-editor-mobile.png'),fullPage:true});
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
-  expect(f.requests.created).toHaveLength(1);expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,name:'Branch property enquiries',fallbackProject:'Branch Residences',triggerMessage:'Thank you for your Branch Residences enquiry! Please share your requirements.',sendTiming:'AFTER_ANSWERS',questions:[{text:'What is your budget?'},{text:'Which location do you prefer?'}],recipients:[{name:'Branch team',phone:contacts[accounts[1].id][0].phone,leadCount:2}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone,adMappings:[{match:'branch-ad-42',project:'Riverside Homes'}],maxReminders:2,reminderAfterMinutes:30});
+  expect(f.requests.created).toHaveLength(1);expect(f.requests.created[0]).toMatchObject({accountId:accounts[1].id,name:'Branch property enquiries',fallbackProject:'Branch Residences',triggerMessage:'Thank you for your Branch Residences enquiry! Please share your requirements.',sendTiming:'AFTER_ANSWERS',questions:[{text:'What is your budget?'},{text:'Which location do you prefer?'}],recipients:[{name:'Branch team',phone:contacts[accounts[1].id][0].phone,leadCount:2}],executiveNotificationPhone:contacts[accounts[1].id][1].phone,notificationPhone:contacts[accounts[1].id][2].phone,adMappings:[],maxReminders:2,reminderAfterMinutes:30});
   expect(new Set(f.requests.created[0].questions.map(question=>question.id)).size).toBe(2);expect(f.requests.created[0].testMode).toBe(false);
   expect(f.requests.created[0]).not.toHaveProperty('enabled');expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('status')).toContainText('saved paused');
@@ -139,18 +139,67 @@ test('creates an ad-only flow with ordered questions, account-scoped recipients,
 });
 
 test('immediate sharing previews only identity fields and edits do not activate a paused flow',async({page})=>{
-  const f=await workspace(page,{rules:[rule()]});await page.goto('/whatsapp-followups');
+  const saved={...rule(),adMappings:[{match:'legacy-ad',project:'Saved legacy project'}]};
+  const f=await workspace(page,{rules:[saved]});await page.goto('/whatsapp-followups');
   await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
   await expect(dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true})).toBeDisabled();
   await expect(dialog.getByLabel('Ad automatic message to match',{exact:true})).toHaveValue(config().triggerMessage!);
-  await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
   await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
+  await expect(dialog.getByRole('button',{name:'Next: questions',exact:true})).toHaveCount(0);
   await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
   await expect(dialog.locator('.wf-preview pre')).toContainText('Name: WhatsApp contact name');
   await expect(dialog.locator('.wf-preview pre')).not.toContainText('What is your budget?');await expect(dialog.locator('.wf-preview pre')).not.toContainText('Which location do you prefer?');
   await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
-  expect(f.requests.updated).toHaveLength(1);expect(f.requests.updated[0]).toMatchObject({accountId:accounts[0].id,sendTiming:'IMMEDIATE'});expect(f.requests.enabled).toEqual([]);
+  expect(f.requests.updated).toHaveLength(1);expect(f.requests.updated[0]).toMatchObject({accountId:accounts[0].id,sendTiming:'IMMEDIATE',questions:[],greeting:'',completionMessage:'',maxReminders:0,reminderAfterMinutes:30,adMappings:saved.adMappings});expect(f.requests.enabled).toEqual([]);
   await expect(page.getByRole('button',{name:'Activate follow-up',exact:true})).toBeVisible();
+});
+
+test('creates immediate sharing without configuring questions or reminders',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const f=await workspace(page);await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:'Create follow-up',exact:true}).first().click();const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Follow-up name',{exact:true}).fill('Immediate resort leads');
+  await dialog.getByRole('combobox',{name:'WhatsApp account for follow-up',exact:true}).selectOption(accounts[0].id);
+  await dialog.getByLabel('Fallback project name').fill('Shubhkadam Resorts');
+  await dialog.getByLabel('Ad automatic message to match',{exact:true}).fill('Thank you for your resort enquiry!');
+  await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
+  await expect(dialog.getByLabel('Follow-up setup steps')).not.toContainText('Questions');
+  await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveCount(0);
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();
+  await expect(dialog.getByRole('checkbox',{name:'Remind the lead if they stop answering',exact:true})).toHaveCount(0);
+  await dialog.getByRole('checkbox',{name:/Sales team/}).check();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await expect(dialog.locator('.wf-review')).toContainText('Not needed');await expect(dialog.locator('.wf-review')).toContainText('Off');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await page.screenshot({path:test.info().outputPath('immediate-sharing-review-mobile.png'),fullPage:true});
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.created[0]).toMatchObject({sendTiming:'IMMEDIATE',questions:[],greeting:'',completionMessage:'',maxReminders:0,reminderAfterMinutes:30});
+  await expect(page.getByRole('article')).toContainText('Not needed');expect(f.requests.enabled).toEqual([]);
+});
+
+test('switching an immediate flow to after answers requires questions and retains unsaved drafts across toggles',async({page})=>{
+  const saved={...rule(),sendTiming:'IMMEDIATE' as const,questions:[],greeting:'',completionMessage:'',maxReminders:0 as const};
+  const f=await workspace(page,{rules:[saved]});await page.goto('/whatsapp-followups');await page.getByRole('button',{name:'Edit follow-up',exact:true}).click();const dialog=page.getByRole('dialog');
+  await dialog.getByRole('radio',{name:/After all questions are answered/}).check();await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await expect(dialog.getByLabel('Greeting message')).not.toHaveValue('');await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveAttribute('required','');
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toBeVisible();
+  await dialog.getByRole('textbox',{name:'Question 1',exact:true}).fill('What dates would you like?');
+  await dialog.getByRole('checkbox',{name:'Remind the lead if they stop answering',exact:true}).check();await dialog.getByLabel('Reminder delay in minutes',{exact:true}).fill('2');
+  await dialog.getByRole('button',{name:'Back',exact:true}).click();await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Back',exact:true}).click();
+  await dialog.getByRole('radio',{name:/After all questions are answered/}).check();await dialog.getByRole('button',{name:'Next: questions',exact:true}).click();
+  await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toHaveValue('What dates would you like?');
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await expect(dialog.getByRole('textbox',{name:'Question 1',exact:true})).toBeVisible();
+  await dialog.getByRole('button',{name:'Back',exact:true}).click();await dialog.getByRole('radio',{name:/Immediately when the lead arrives/}).check();
+  await dialog.getByRole('button',{name:'Next: recipients',exact:true}).click();await dialog.getByRole('button',{name:'Next: notifications',exact:true}).click();
+  await dialog.getByRole('button',{name:'Save follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  expect(f.requests.updated[0]).toMatchObject({sendTiming:'IMMEDIATE',questions:[],maxReminders:0,reminderAfterMinutes:30});
+});
+
+test('shows immediate lead history without empty question progress',async({page})=>{
+  const lead={...conversation('immediate-lead','Immediate Guest','COMPLETED'),questions:[],answers:[],questionIndex:0};
+  await workspace(page,{rules:[{...rule(true),sendTiming:'IMMEDIATE',questions:[],greeting:''}],leads:[lead]});await page.goto('/whatsapp-followups');
+  await page.getByRole('button',{name:/Incoming leads/}).click();await expect(page.getByRole('article')).toContainText('No questions needed');await expect(page.getByRole('article')).not.toContainText('0 / 0');
+  await page.getByRole('button',{name:'View lead',exact:true}).click();const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('This lead uses immediate sharing; no questions are asked.');await expect(dialog.getByRole('heading',{name:'Questions and answers',exact:true})).toHaveCount(0);
 });
 
 test('creates another ad follow-up on an existing account and requires its automatic message',async({page})=>{

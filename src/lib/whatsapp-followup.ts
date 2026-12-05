@@ -29,20 +29,25 @@ const questionSchema=z.object({id:z.string().trim().min(1).max(100),text:z.strin
   if(question.options.some(optOut))ctx.addIssue({code:'custom',path:['options'],message:'Answer options cannot use STOP or another opt-out phrase.'});
 });
 const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000)});
-const configSchema=z.object({
+const immediateFields={greeting:'',completionMessage:'',questions:[],maxReminders:0 as const,reminderAfterMinutes:30};
+const configSchema=z.preprocess(value=>value&&typeof value==='object'&&!Array.isArray(value)&&(value as {sendTiming?:unknown}).sendTiming==='IMMEDIATE'?{...value,...immediateFields}:value,z.object({
   accountId:z.string().trim().min(1).max(200),name:z.string().trim().min(1).max(100),fallbackProject:z.string().trim().min(1).max(120),
   testMode:z.boolean().default(false),
   triggerMessage:z.string().trim().max(2000).default(''),
-  greeting:z.string().trim().min(1).max(2000),completionMessage:z.string().trim().max(2000).default(''),
-  questions:z.array(questionSchema).min(1).max(20),sendTiming:z.enum(['IMMEDIATE','AFTER_ANSWERS']),
+  greeting:z.string().trim().max(2000).default(''),completionMessage:z.string().trim().max(2000).default(''),
+  questions:z.array(questionSchema).max(20).default([]),sendTiming:z.enum(['IMMEDIATE','AFTER_ANSWERS']),
   recipients:z.array(recipientSchema).min(1).max(100),executiveNotificationPhone:whatsappDestinationSchema.transform(value=>value||null),notificationPhone:whatsappDestinationSchema.transform(value=>value||null),
   adMappings:z.array(z.object({match:z.string().trim().min(1).max(500),project:z.string().trim().min(1).max(120)})).max(25).default([]),
   reminderAfterMinutes:z.number().int().min(5).max(720).default(30),maxReminders:z.union([z.literal(0),z.literal(1),z.literal(2)]).default(0),
 }).superRefine((value,ctx)=>{
+  if(value.sendTiming==='AFTER_ANSWERS'){
+    if(!value.greeting)ctx.addIssue({code:'custom',path:['greeting'],message:'Write the greeting that new leads should receive.'});
+    if(!value.questions.length)ctx.addIssue({code:'custom',path:['questions'],message:'Add at least one question before sharing leads after answers.'});
+  }
   if(new Set(value.questions.map(q=>q.id)).size!==value.questions.length)ctx.addIssue({code:'custom',path:['questions'],message:'Use a different ID for each question.'});
   if(new Set(value.recipients.map(r=>r.phone)).size!==value.recipients.length)ctx.addIssue({code:'custom',path:['recipients'],message:'Select each recipient only once.'});
   for(const key of ['executiveNotificationPhone','notificationPhone'] as const)if(value[key]&&value.recipients.some(r=>r.phone===value[key]))ctx.addIssue({code:'custom',path:[key],message:'Choose notifications separately from lead recipients.'});
-});
+}));
 
 async function transact<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
   for(let attempt=0;attempt<5;attempt++)try{return await databaseTransaction(work);}catch(error){
@@ -223,7 +228,7 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     if(!rule)return;
     await tx.whatsAppFollowupRule.update({where:{id:rule.id},data:{version:{increment:1}}});
     let conversation=active||(latest?.ruleId===rule.id?latest:null);
-    const config=snapshot(rule.config);
+    const savedConfig=snapshot(rule.config),config=savedConfig.sendTiming==='IMMEDIATE'?{...savedConfig,...immediateFields}:savedConfig;
     let choiceAnswer:string|undefined;
     if(event.choice){
       // Poll updates never start/restart a conversation. Only the current poll
@@ -250,7 +255,7 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
       const deleted=(await tx.setting.findUnique({where:{key:contactDeletionKey(sender.organizationId,sender.id,from.data)}}))?.value as DeletedContact|null;
       if(deleted&&(deleted.optedOut||event.timestamp<=Math.max(deleted.deletedAt,deleted.latestInboundAt)||observed.getTime()<=deleted.deletedAt))return;
       if(await tx.whatsAppFollowupConversation.findFirst({where:{...where,status:'OPTED_OUT'},select:{id:true}}))return;
-      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(whatsappAdEvidence(event.ad,config).ad):null,config:json(config),answers:[],lastInboundAt:timestamp,startedAt:observed}});
+      conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(whatsappAdEvidence(event.ad,config).ad):null,config:json(config),answers:[],lastInboundAt:timestamp,startedAt:observed,...(config.sendTiming==='IMMEDIATE'?{status:'COMPLETED',completedAt:observed}:{})}});
     }
     if(!conversation)return;
     if(greetingEvent&&!creating)return;
@@ -271,9 +276,11 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     }
     if(creating){
       const config=snapshot(conversation.config);
-      const greeting=await queue(tx,conversation,'greeting','GREETING',`${render(config.greeting,conversation)}\n\nReply STOP to stop automatic messages.`);
-      await queueQuestion(tx,conversation,0,greeting.id);
       if(config.sendTiming==='IMMEDIATE')await queueForward(tx,conversation);
+      else{
+        const greeting=await queue(tx,conversation,'greeting','GREETING',`${render(config.greeting,conversation)}\n\nReply STOP to stop automatic messages.`);
+        await queueQuestion(tx,conversation,0,greeting.id);
+      }
     }else if(rule.enabled&&!stopped.has(conversation.status)){
       await consumeAnswer(tx,conversation);
       for(const message of await tx.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(tx,message);

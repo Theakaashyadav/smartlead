@@ -2,6 +2,8 @@
 
 Responses use `{ "data": ... }`; errors use `{ "error": { "code": "...", "message": "..." } }`. Mutations accept JSON. Session cookies authorize protected requests. Browser mutations are origin-checked; cross-site requests are rejected. No CORS access is granted. HTTP statuses include 400 validation, 401 sign-in required, 403 forbidden, 404 missing/inaccessible, 409 conflict, 410 expired capability, 429 rate limit, and 502 integration unavailable.
 
+Immediate sharing (`sendTiming: IMMEDIATE`) does not require questions or a greeting. Saves normalize `questions` to `[]`, greeting/completion to empty strings, and reminders to off. New matched leads are completed and forwarded without customer messages. `AFTER_ANSWERS` requires a non-empty greeting and 1?20 valid questions. Existing conversation snapshots keep their saved behavior.
+
 WhatsApp follow-up questions remain plain text when `options` is omitted (up to 500 characters). Multiple-choice questions allow 2–12 trimmed labels, each 1–100 characters, unique without regard to case; the question text permits 255 characters. STOP and supported opt-out phrases cannot be answer labels. Choice questions send a single-answer WhatsApp poll. If template expansion exceeds the poll title limit, the full question is sent first and the poll follows it. A typed exact label or its 1-based number is also accepted; other replies produce one clarification and keep the same question open. Poll votes must match the current question, customer, account, and recorded outbound provider message ID. Stale/retracted votes do not answer later questions or start new leads. Stored answers and shared lead details contain the selected human-readable label.
 
 | Method | Endpoint | Access / behavior |
