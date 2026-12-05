@@ -18,6 +18,7 @@ import { ensureTemporaryStorage, maintainTemporaryStorage } from './temporary-le
 import { waitForWhatsAppCommand, whatsappCommandVersion } from './whatsapp-worker-wake';
 import { ensureWhatsAppFollowupStorage, maintainWhatsAppFollowups } from './whatsapp-followup';
 import { maintainWhatsAppAdContexts } from './whatsapp-ad-context';
+import {ensureBulkMessagingStorage,processBulkMessaging} from './bulk-messaging';
 
 export function startWorkerService({closeDatabase=false}={}){
   const controller=new AbortController();
@@ -35,6 +36,8 @@ export function startWorkerService({closeDatabase=false}={}){
     await ensureTemporaryStorage();
     stage='whatsapp-followup-storage';
     await ensureWhatsAppFollowupStorage();
+    stage='whatsapp-bulk-storage';
+    await ensureBulkMessagingStorage();
     stage='lease';
     let waiting=false;
     while(!stopping()&&!await lease.acquire()){
@@ -113,6 +116,7 @@ export function startWorkerService({closeDatabase=false}={}){
         loop('contacts',()=>drainJobs(5,0,undefined,()=>!stopping(),['CONTACTS']),1000),
         loop('temporary-storage',()=>maintainTemporaryStorage(),5000),
         loop('whatsapp-followups',()=>maintainWhatsAppFollowups(),5000),
+        loop('whatsapp-bulk-messaging',()=>processBulkMessaging(),1000),
         loop('whatsapp-ad-contexts',()=>maintainWhatsAppAdContexts(),5000),
         (async()=>{if(!isDemo()){await recoverSheetOutputs();await recoverUnavailableSheetWrites();}})(),
       ];

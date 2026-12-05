@@ -500,3 +500,53 @@ model WhatsAppAdContext {
   @@index([organizationId, receivedAt])
   @@index([ocrStatus, receivedAt])
 }
+
+model WhatsAppBulkCampaign {
+  id String @id  @default(cuid())
+  organizationId String
+  senderId String
+  name String
+  status String @default("DRAFT")
+  encryptedBody String
+  encryptedAttachment String?
+  attachmentName String?
+  attachmentMime String?
+  attachmentSize Int?
+  fingerprint String
+  recipientCount Int
+  nextSendAt DateTime?
+  consent Boolean @default(false)
+  startedAt DateTime?
+  finishedAt DateTime?
+  error String?
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([organizationId, createdAt])
+  @@index([senderId, status, nextSendAt])
+
+}
+
+model WhatsAppBulkMessage {
+  id String @id  @default(cuid())
+  organizationId String
+  campaignId String
+  senderId String
+  phone String
+  name String?
+  position Int
+  status String @default("PENDING")
+  attempts Int @default(0)
+  claimToken String?
+  processingAt DateTime?
+  sendStartedAt DateTime?
+  submittedAt DateTime?
+  providerMessageId String?
+  error String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([campaignId, position])
+  @@index([campaignId, status, position])
+  @@index([senderId, status, processingAt])
+
+}

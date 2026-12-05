@@ -5,7 +5,13 @@ import type { SendInput } from './whatsapp';
 
 // The final provider handoff must still belong to a live processing message.
 // Sheet-free test flows intentionally have no Message record.
-export async function assertMessageSubmission(input:Pick<SendInput,'messageId'|'purpose'|'followupClaimToken'>,senderId:string){
+export async function assertMessageSubmission(input:Pick<SendInput,'messageId'|'purpose'|'followupClaimToken'|'bulkClaimToken'>,senderId:string){
+  if(input.purpose==='WHATSAPP_BULK'){
+    if(!input.messageId||!input.bulkClaimToken)throw new AppError(409,'This bulk message has no active sending claim.','WORK_CANCELLED');
+    const {assertBulkSubmission}=await import('./bulk-messaging');
+    await assertBulkSubmission(input.messageId,senderId,input.bulkClaimToken);
+    return;
+  }
   if(input.purpose==='WHATSAPP_FOLLOWUP'){
     if(!input.messageId)throw new AppError(409,'This WhatsApp follow-up has no saved message.','WORK_CANCELLED');
     const {assertFollowupSubmission}=await import('./whatsapp-followup');

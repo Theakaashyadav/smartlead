@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks=vi.hoisted(()=>({probe:vi.fn(),schedule:vi.fn(),drain:vi.fn(),detach:vi.fn(),closeEditor:vi.fn(),provider:vi.fn(),connect:vi.fn()}));
+const mocks=vi.hoisted(()=>({probe:vi.fn(),schedule:vi.fn(),drain:vi.fn(),detach:vi.fn(),closeEditor:vi.fn(),provider:vi.fn(),connect:vi.fn(),bulkStorage:vi.fn(),bulk:vi.fn()}));
 vi.mock('@/lib/worker-browser',async importOriginal=>({...await importOriginal<typeof import('@/lib/worker-browser')>(),verifyWorkerBrowser:mocks.probe}));
 vi.mock('@/lib/engine',()=>({scheduleJobs:mocks.schedule,drainJobs:mocks.drain}));
 vi.mock('@/lib/whatsapp-native',()=>({detachNativeWhatsApp:mocks.detach}));
 vi.mock('@/lib/public-sheet-editor',()=>({closePublicSheetEditor:mocks.closeEditor}));
 vi.mock('@/lib/whatsapp',()=>({whatsappProvider:mocks.provider}));
+vi.mock('@/lib/bulk-messaging',()=>({ensureBulkMessagingStorage:mocks.bulkStorage,processBulkMessaging:mocks.bulk}));
 import { db, databaseHealth } from '@/lib/db';
 import { startWorkerService } from '@/lib/worker-service';
 import { WorkerBrowserError } from '@/lib/worker-browser';
@@ -25,6 +26,19 @@ beforeEach(async()=>{
 afterEach(async()=>{for(const service of services.splice(0)){service.stop();await service.done;}vi.unstubAllEnvs();});
 afterAll(()=>db.$disconnect());
 describe('worker embedded in the website process',()=>{
+  it('keeps the normal send lane responsive while a bulk handoff is in progress',async()=>{
+    vi.stubEnv('WHATSAPP_LOGIN_MODE','socket');
+    let finish!:()=>void,bulkStarted=false,sends=0;
+    const sending=new Promise<void>(resolve=>{finish=resolve;});
+    mocks.bulk.mockImplementation(async()=>{bulkStarted=true;await sending;});
+    mocks.drain.mockImplementation(async(_limit,_delay,_organization,_running,types:string[])=>{if(types?.includes('SEND'))sends++;return 0;});
+    const service=startWorkerService();services.push(service);
+    try{
+      await vi.waitFor(()=>expect(bulkStarted).toBe(true));
+      await vi.waitFor(()=>expect(sends).toBeGreaterThanOrEqual(2));
+      expect(mocks.bulkStorage).toHaveBeenCalledOnce();
+    }finally{service.stop();finish();await service.done;}
+  });
   it('keeps logout responsive while connecting and sending are still in progress',async()=>{
     vi.stubEnv('WHATSAPP_LOGIN_MODE','socket');
     let finishConnect!:()=>void,finishSend!:()=>void;

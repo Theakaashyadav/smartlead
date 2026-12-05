@@ -400,10 +400,16 @@ export async function persistIncomingMessage(event:IncomingWhatsAppMessage,isAct
   if(!event.choice&&event.source!=='AUTO_GREETING')event=await associateIncomingAd(event);
   if(!isActive())return;
   const {receiveFollowupMessage}=await import('./whatsapp-followup');
+  const {receiveBulkMessagingReply}=await import('./bulk-messaging');
   // The workflow deduplicates the original stanza ID. A lost database response
   // can therefore be retried without producing another greeting or question.
   for(let attempt=0;attempt<3&&isActive();attempt++){
-    try{await receiveFollowupMessage(event);return;}
+    try{
+      const results=await Promise.allSettled([receiveFollowupMessage(event),receiveBulkMessagingReply(event)]);
+      const failure=results.find(result=>result.status==='rejected');
+      if(failure?.status==='rejected')throw failure.reason;
+      return;
+    }
     catch(error){if(attempt===2)throw error;await new Promise(resolve=>setTimeout(resolve,150*(attempt+1)));}
   }
 }

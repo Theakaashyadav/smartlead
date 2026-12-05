@@ -16,9 +16,22 @@ import { assertMessageSubmission } from './message-submission';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
 import { attachWebIncomingMessages, clearIncomingAdContext } from './whatsapp-incoming';
 import {bindWebFollowupPoll,reserveWebFollowupPoll} from './whatsapp-followup-polls';
+import {validateBulkAttachment,type BulkAttachmentData} from './bulk-attachments';
+import {BULK_CAPTION_LIMIT,BULK_TEXT_LIMIT} from './bulk-messaging-shared';
 
 export class UncertainDelivery extends Error {}
-export interface SendInput {to:string;body:string;poll?:{options:string[]};template?:string|null;language?:string;parameters:string[];messageId?:string;followupClaimToken?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'|'WHATSAPP_FOLLOWUP'}
+export interface SendInput {to:string;body:string;poll?:{options:string[]};attachment?:BulkAttachmentData;template?:string|null;language?:string;parameters:string[];messageId?:string;followupClaimToken?:string;bulkClaimToken?:string;purpose?:'LEAD_SENT_NOTIFICATION'|'EXECUTIVE_LEAD_SENT_NOTIFICATION'|'WHATSAPP_FOLLOWUP'|'WHATSAPP_BULK'}
+export function prepareWhatsAppAttachment(input:SendInput):BulkAttachmentData|null{
+  if(input.purpose==='WHATSAPP_BULK'){
+    if(!input.messageId||!input.bulkClaimToken)throw new AppError(409,'This bulk message has no active sending claim.','WORK_CANCELLED');
+    if(input.poll||isWhatsAppGroup(input.to))throw new AppError(400,'Bulk messaging supports individual phone numbers and text or file messages.');
+    if(typeof input.body!=='string'||!input.body.trim()||input.body.length>(input.attachment?BULK_CAPTION_LIMIT:BULK_TEXT_LIMIT))throw new AppError(400,`Write a message of up to ${input.attachment?BULK_CAPTION_LIMIT:BULK_TEXT_LIMIT} characters.`);
+  }
+  if(!input.attachment)return null;
+  if(input.purpose!=='WHATSAPP_BULK')throw new AppError(400,'File attachments are available for bulk messages.');
+  if(!(input.attachment.data instanceof Uint8Array)||typeof input.attachment.filename!=='string'||typeof input.attachment.mimeType!=='string')throw new AppError(400,'Choose a valid attachment.');
+  return validateBulkAttachment(input.attachment.data,input.attachment.filename,input.attachment.mimeType);
+}
 export interface WhatsAppProvider {
   connect(options?:{interactive?:boolean;requireActive?:boolean}):Promise<void>;
   disconnect():Promise<void>;
@@ -34,7 +47,7 @@ export class DemoWhatsAppProvider implements WhatsAppProvider {
   async disconnect(){await db.sender.update({where:{id:this.sender.id},data:{status:'DISCONNECTED',qrCode:null}});}
   async getConnectionStatus(){return (await db.sender.findUniqueOrThrow({where:{id:this.sender.id}})).status;}
   async getQRCode(){return null;}
-  async sendMessage(input:SendInput){if(await this.getConnectionStatus()!=='CONNECTED')throw new AppError(409,'Demo sender is disconnected');await assertMessageSubmission(input,this.sender.id);return {id:`demo-${crypto.randomUUID()}`,status:'SUBMITTED' as const};}
+  async sendMessage(input:SendInput){prepareWhatsAppAttachment(input);if(await this.getConnectionStatus()!=='CONNECTED')throw new AppError(409,'Demo sender is disconnected');await assertMessageSubmission(input,this.sender.id);return {id:`demo-${crypto.randomUUID()}`,status:'SUBMITTED' as const};}
   async getMessageStatus(){return 'SUBMITTED';}
   async handleIncomingEvents(){}
 }
@@ -47,6 +60,7 @@ export class MetaWhatsAppProvider implements WhatsAppProvider {
   async getConnectionStatus(){return this.sender.status;}
   async getQRCode(){return null;}
   async sendMessage(input:SendInput){
+    if(input.purpose==='WHATSAPP_BULK'||input.attachment)throw new AppError(400,'Bulk messages require a linked WhatsApp account.');
     if(isWhatsAppGroup(input.to))throw new AppError(400,'Use a linked WhatsApp account to send to groups.');
     if(!input.template)throw new AppError(400,'Set an approved Meta template for this sheet. Automatic notifications always use approved templates.');
     const payload={messaging_product:'whatsapp',to:input.to.replace('+',''),type:'template',template:{name:input.template,language:{code:input.language||'en'},components:[{type:'body',parameters:input.parameters.map(text=>({type:'text',text}))}]}};
@@ -209,6 +223,7 @@ export class WebWhatsAppProvider implements WhatsAppProvider {
     }
   }
   async sendMessage(input:SendInput){
+    const attachment=prepareWhatsAppAttachment(input);
     const c=clients.get(this.sender.id);if(!c||await this.getConnectionStatus()!=='CONNECTED')throw new AppError(409,'WhatsApp is disconnected','DISCONNECTED');
     try{await c.pupPage!.evaluate(installWhatsAppCompatibility);}catch{throw new AppError(409,'WhatsApp is reconnecting; outgoing leads remain queued.','DISCONNECTED');}
     let recipient:{_serialized:string}|null;
@@ -238,12 +253,12 @@ export class WebWhatsAppProvider implements WhatsAppProvider {
     }
     if(clients.get(this.sender.id)!==c)throw new AppError(409,'WhatsApp is reconnecting; outgoing leads remain queued.','DISCONNECTED');
     const pollSecret=input.poll?await reserveWebFollowupPoll(input,this.sender.id):undefined;
-    const {Poll}=input.poll?await import('whatsapp-web.js'):{Poll:null};
-    const content=Poll&&input.poll?new Poll(input.body,input.poll.options,{allowMultipleAnswers:false,messageSecret:pollSecret}):input.body;
+    const media=input.poll||attachment?await import('whatsapp-web.js'):null;
+    const content=attachment&&media?new media.MessageMedia(attachment.mimeType,Buffer.from(attachment.data).toString('base64'),attachment.filename,attachment.data.length):input.poll&&media?new media.Poll(input.body,input.poll.options,{allowMultipleAnswers:false,messageSecret:pollSecret}):input.body;
     await assertMessageSubmission(input,this.sender.id);
     if(clients.get(this.sender.id)!==c)throw new AppError(409,'WhatsApp is reconnecting; outgoing questions remain queued.','DISCONNECTED');
     try{
-      const message=await c.sendMessage(recipient._serialized,content,{sendSeen:false});
+      const message=await c.sendMessage(recipient._serialized,content,{sendSeen:false,...(attachment?{caption:input.body,sendMediaAsDocument:!['image/jpeg','image/png','image/webp','video/mp4'].includes(attachment.mimeType)}:{})});
       const id=(message?.id as {_serialized?:string;$1?:string}|undefined)?._serialized||(message?.id as {$1?:string}|undefined)?.$1;
       if(!id)throw new UncertainDelivery('WhatsApp returned no message identifier.');
       if(input.poll&&!await bindWebFollowupPoll(this.sender.id,input.to,message,()=>clients.get(this.sender.id)===c))throw new UncertainDelivery('The poll submission could not be associated with its saved question.');

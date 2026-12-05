@@ -26,6 +26,14 @@ Use **Delete follow-up** on a flow card to remove the flow and its recorded lead
 
 Follow-up data uses separate `WhatsAppFollowup*` tables/collections, not Google Sheet lead records. Startup creates the required storage and indexes idempotently, preserving existing sheets, accounts, encryption keys, and sessions. MongoDB and the SQLite demo are both supported.
 
+## Bulk messaging
+
+Open **Bulk messaging** and choose a connected WhatsApp account. Paste phone numbers or upload a CSV, review the valid numbers, then write your message and optionally attach a file. Duplicate numbers and the sending account's own number are excluded. Numbers without a country code use India; use `+` and a country code for international numbers. CSVs can have `phone` and optional `name` columns. Campaigns support up to 1,000 individual recipients and a file up to 5 MB. Supported attachments are JPG, PNG, WebP, MP4, PDF, TXT, CSV, DOCX, XLSX and PPTX. Text allows 4,000 characters, or 1,024 with an attachment.
+
+Review the account, recipients, exact message and attachment, confirm recipient consent, then start sending. Drafts do not send. The first message can start immediately; after each submission attempt, the worker independently draws a random delay from 60 to 120 seconds before the next recipient on that account. The saved schedule survives restarts and pause/resume. Only one campaign can run per account. Closing the page does not stop the background worker. A disconnected account waits for reconnection.
+
+Campaigns show progress, next-send time and individual results. **Submitted** means WhatsApp accepted the send; it does not confirm delivery or reading. Pause, resume or cancel a campaign, export its results, and explicitly retry known failures. A message already being submitted may still finish after pausing or cancelling. An uncertain submission stops the campaign for review: check WhatsApp and confirm **Sent** or **Not sent** before continuing, so the app does not automatically duplicate an uncertain message. Supported opt-out replies such as `STOP` exclude that number from future bulk campaigns on the same sending account. Message and attachment contents are encrypted in the database; campaigns use separate `WhatsAppBulk*` storage from sheets and follow-ups.
+
 ## Separate organisations
 
 Use **Create an account** on the login page (or `/register`) for each organisation. Enter your name, organisation name, mobile number, and a four-digit PIN. Indian mobile numbers need no country code. Each registration opens an empty workspace with its own WhatsApp connection, Google Sheets, contacts, recipients, leads, credentials, settings, and job history. Administrators can access only their own organisation. Users added through the team API belong to the inviting administrator's organisation; use registration for an independent organisation.
@@ -48,7 +56,7 @@ Node.js **22.18 or newer** is required. Configure MongoDB using the steps below 
 
 Double-click **Start SmartLead.cmd**. It starts both the built application and automatic sending in the background, waits until they are ready, and opens **http://127.0.0.1:3000/login**. They keep running after the launcher closes. Run the launcher again after restarting Windows; opening it again while the app is running reuses the existing processes. Logs are in `data/smartlead-server.log`, `data/smartlead-server.error.log`, `data/smartlead-worker.log`, and `data/smartlead-worker.error.log`.
 
-1. Log in. The dashboard has only **Connect Sheets** and **Connect WhatsApp** cards.
+1. Log in. The dashboard links to **Connect Sheets**, **Connect WhatsApp**, and **Bulk messaging**. Ad lead automation is available under **Follow-ups** in the navigation.
 2. Open **Connect WhatsApp** → **Connect WhatsApp** and scan the QR shown in SmartLead. Use **Add WhatsApp account** to name and link additional accounts, then select an account card to connect or log out of that account. Each account keeps its own saved login, contacts, and groups. The default socket connection runs without Chromium or a desktop window. After linking, you can close the dashboard; the background worker keeps sending.
 3. Open **Connect Sheets**, paste the link and choose **Continue**. Copy the generated Apps Script code into the spreadsheet’s **Extensions → Apps Script** editor and save it.
 4. Deploy it as a **Web app**, **Execute as: Me**, **Who has access: Anyone**. Authorize the script in Google, paste the deployment’s **/exec** URL into SmartLead, then select **Check connection**. After read and write access is confirmed, choose the tab and name/phone columns. The sheet can stay private.

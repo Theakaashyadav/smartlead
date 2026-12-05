@@ -1,4 +1,5 @@
 import {whatsappFollowupAction} from './whatsapp-followup';
+import {bulkMessagingAction} from './bulk-messaging';
 import { z } from 'zod';
 import { db } from './db';
 import { isDemo } from './config';
@@ -48,6 +49,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   const organizationId=user.organizationId;
   const route=path.join('/');
   if(path[0]==='whatsapp-followups')return whatsappFollowupAction(path.slice(1),method,request,user);
+  if(path[0]==='bulk-messaging')return bulkMessagingAction(path.slice(1),method,request,user);
   const input=async()=>{if(Number(request.headers.get('content-length')||0)>100000)throw new AppError(413,'Request is too large');return request.json();};
   const optionalInput=async()=>request.body===null?{}:input();
   const queryAccountId=()=>accountCommandSchema.parse({accountId:new URL(request.url).searchParams.get('accountId')??undefined}).accountId;

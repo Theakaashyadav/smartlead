@@ -1,8 +1,9 @@
 import {EventEmitter} from 'node:events';
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 
-const received=vi.hoisted(()=>({capture:vi.fn(),recordAd:vi.fn(),guard:vi.fn(),make:vi.fn(),instances:[] as any[]}));
+const received=vi.hoisted(()=>({capture:vi.fn(),bulkReply:vi.fn(),recordAd:vi.fn(),guard:vi.fn(),make:vi.fn(),instances:[] as any[]}));
 vi.mock('@/lib/whatsapp-followup',()=>({receiveFollowupMessage:received.capture,assertFollowupSubmission:received.guard}));
+vi.mock('@/lib/bulk-messaging',()=>({receiveBulkMessagingReply:received.bulkReply}));
 vi.mock('@/lib/whatsapp-ad-context',()=>({recordWhatsAppAdContext:received.recordAd}));
 vi.mock('baileys',async original=>({...await original<typeof import('baileys')>(),default:received.make,fetchLatestWaWebVersion:vi.fn(async()=>({version:[2,3000,1056942037],isLatest:true}))}));
 
@@ -21,7 +22,7 @@ const webMessage=(overrides:Record<string,unknown>={})=>({id:{id:'incoming-one',
 const automatedAd=(phone='919876543211@s.whatsapp.net',extra:Record<string,unknown>={})=>socketMessage({key:{id:'meta-greeting',remoteJid:phone,fromMe:true},pushName:'The business name',message:{extendedTextMessage:{text:'Welcome! Please fill out the form below.',contextInfo:{externalAdReply:{sourceType:'ad',sourceId:'ad-home-1',title:'Meadows Apartments',containsAutoReply:true,...extra}}}}});
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
 
-beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);received.recordAd.mockReset().mockResolvedValue(undefined);received.guard.mockReset().mockResolvedValue(undefined);});
+beforeEach(()=>{received.capture.mockReset().mockResolvedValue(undefined);received.bulkReply.mockReset().mockResolvedValue(undefined);received.recordAd.mockReset().mockResolvedValue(undefined);received.guard.mockReset().mockResolvedValue(undefined);});
 afterEach(async()=>{await closeSocketWhatsApp();clearIncomingAdContext();vi.useRealTimers();vi.unstubAllEnvs();vi.restoreAllMocks();});
 afterAll(()=>db.$disconnect());
 
@@ -410,6 +411,14 @@ describe('incoming transport handoff',()=>{
     expect(received.capture.mock.calls.map(([event])=>event.messageId)).toEqual(['incoming-one','second']);
     active=false;client.emit('message',webMessage({id:{id:'after-logout'}}));
     await new Promise(resolve=>setTimeout(resolve,10));expect(received.capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('still records bulk opt-outs when the follow-up capture fails',async()=>{
+    const event={accountId:'bulk-account',messageId:'customer-stop',from:'+919876543211',name:'Customer',body:'STOP',timestamp:Date.now(),receivedAt:Date.now(),hasMedia:false,ad:{id:'stop-context'}};
+    received.capture.mockRejectedValue(new Error('Follow-up storage unavailable'));
+    await expect(persistIncomingMessage(event,()=>true)).rejects.toThrow('Follow-up storage unavailable');
+    expect(received.bulkReply).toHaveBeenCalledTimes(3);
+    expect(received.bulkReply.mock.calls.every(([message])=>message.messageId===event.messageId&&message.body==='STOP')).toBe(true);
   });
 
   it('retries a transient durable-capture failure using the same message identity before moving to the next browser arrival',async()=>{

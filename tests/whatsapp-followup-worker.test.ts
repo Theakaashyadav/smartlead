@@ -1,6 +1,7 @@
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 
 const followups=vi.hoisted(()=>({dispatch:vi.fn(),ensure:vi.fn(),maintain:vi.fn(),assert:vi.fn()}));
+vi.mock('@/lib/bulk-messaging',()=>({ensureBulkMessagingStorage:vi.fn(async()=>{}),processBulkMessaging:vi.fn(async()=>{})}));
 vi.mock('@/lib/whatsapp-followup',()=>({
   dispatchFollowupMessage:followups.dispatch,
   ensureWhatsAppFollowupStorage:followups.ensure,

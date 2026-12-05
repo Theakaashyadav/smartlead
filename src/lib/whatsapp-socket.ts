@@ -1,4 +1,4 @@
-import type { Contact, GroupMetadata, WASocket, WAMessage, WAVersion } from 'baileys';
+import type { AnyMessageContent, Contact, GroupMetadata, WASocket, WAMessage, WAVersion } from 'baileys';
 import type { Sender } from '@/generated/mongo';
 import QRCode from 'qrcode';
 import pino from 'pino';
@@ -9,7 +9,7 @@ import { phoneSchema } from './validation';
 import { isWhatsAppGroup, mergeWhatsAppContact, type WhatsAppContact } from './simple-shared';
 import { socketAuthState } from './whatsapp-socket-auth';
 import { clearWhatsAppLoginData } from './whatsapp-login-data';
-import { UncertainDelivery, type SendInput, type WhatsAppProvider } from './whatsapp';
+import { UncertainDelivery, prepareWhatsAppAttachment, type SendInput, type WhatsAppProvider } from './whatsapp';
 import {reserveSocketFollowupPoll,restoredSocketFollowupPoll} from './whatsapp-followup-polls';
 import { redactSessionLogs } from './session-log-redaction';
 import { captureSocketAdMetadata, clearIncomingAdContext, normalizeSocketIncomingMessage, persistIncomingMessage } from './whatsapp-incoming';
@@ -23,7 +23,7 @@ type Session = {
   events: Promise<void>; background: Promise<void>; incoming:Promise<void>; warming?: Promise<void>;
   contactsLoaded: boolean;
   contacts: Map<string, WhatsAppContact>; recipients: Map<string, { jid: string; expiresAt: number }>;
-  recentMessages: Map<string,{body:string;content?:import('baileys').WAMessageContent;expiresAt:number}>;
+  recentMessages: Map<string,{body:string;content?:import('baileys').WAMessageContent;mediaRecipient?:string;expiresAt:number}>;
   pendingContacts: Map<string, Partial<Contact>>; contactMappings: Map<string,string>; namesHydrated: boolean; refreshingContacts?: Promise<void>;
   missingContactKeys: Set<string>; requestedContactKeys: Map<string,number>; contactSyncBlocked: boolean;
   contactSyncError: string | null; contactSyncStatus: 'READY' | 'SYNCING' | 'WAITING_PHONE' | 'ERROR';
@@ -352,6 +352,7 @@ async function open(session: Session) {
       const poll=await restoredSocketFollowupPoll(session.id,key.id,requestedJid,[activeSocket.user?.id,activeSocket.user?.lid].filter((jid):jid is string=>!!jid));
       if(poll)return poll;
       const recent=session.recentMessages.get(key.id);
+      if(recent?.mediaRecipient&&recent.expiresAt>Date.now())return requestedJid&&normalizedUser(requestedJid)===normalizedUser(recent.mediaRecipient)?recent.content:undefined;
       if(recent&&recent.expiresAt>Date.now())return recent.content?undefined:{conversation:recent.body};
       session.recentMessages.delete(key.id);
       const message = await db.message.findUnique({ where: { providerMessageId: providerId(session.id, key.id) } });
@@ -599,6 +600,7 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
     return [...session.contacts.values()];
   }
   async sendMessage(input: SendInput) {
+    const attachment=prepareWhatsAppAttachment(input);
     const session = sessions.get(this.sender.id);
     if (!session?.connected || !session.socket) throw new AppError(409, 'WhatsApp is disconnected', 'DISCONNECTED');
     const socket = session.socket;
@@ -625,29 +627,45 @@ export class SocketWhatsAppProvider implements WhatsAppProvider {
       session.recipients.set(input.to, recipient);
     }
     if (!session.connected || session.socket !== socket) throw new AppError(409, 'WhatsApp is reconnecting; leads remain queued.', 'DISCONNECTED');
-    const { generateMessageIDV2 } = await import('baileys');
+    const { generateMessageIDV2,proto } = await import('baileys');
     const messageId = generateMessageIDV2(socket.user?.id);
     const preparedPoll=input.poll?await reserveSocketFollowupPoll(input,this.sender.id,providerId(this.sender.id,messageId),recipient.jid,[socket.user?.id,socket.user?.lid].filter((jid):jid is string=>!!jid),socket.waUploadToServer):undefined;
     if (input.messageId&&!preparedPoll) {
-      const claimed = input.purpose==='WHATSAPP_FOLLOWUP'
-        ? await db.whatsAppFollowupMessage.updateMany({where:{id:input.messageId,senderId:this.sender.id,status:'PROCESSING',...(input.followupClaimToken!==undefined?{claimToken:input.followupClaimToken}:{})},data:{providerMessageId:providerId(this.sender.id,messageId)}})
-        : input.purpose==='EXECUTIVE_LEAD_SENT_NOTIFICATION'
-        ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING',executiveNotificationStatus:'PROCESSING'},data:{executiveNotificationProviderMessageId:providerId(this.sender.id,messageId)}})
-        : input.purpose==='LEAD_SENT_NOTIFICATION'
-        ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING'},data:{notificationProviderMessageId:providerId(this.sender.id,messageId)}})
-        : await db.message.updateMany({ where: { id: input.messageId, senderId: this.sender.id, status: 'PROCESSING' }, data: { providerMessageId: providerId(this.sender.id, messageId) } });
-      if (!claimed.count) throw new AppError(409, 'This message was cancelled or is no longer processing.', 'WORK_CANCELLED');
+      if(input.purpose==='WHATSAPP_BULK'){
+        const {reserveBulkProviderMessage}=await import('./bulk-messaging');
+        await reserveBulkProviderMessage(input.messageId,this.sender.id,input.bulkClaimToken!,providerId(this.sender.id,messageId));
+      }else{
+        const claimed = input.purpose==='WHATSAPP_FOLLOWUP'
+          ? await db.whatsAppFollowupMessage.updateMany({where:{id:input.messageId,senderId:this.sender.id,status:'PROCESSING',...(input.followupClaimToken!==undefined?{claimToken:input.followupClaimToken}:{})},data:{providerMessageId:providerId(this.sender.id,messageId)}})
+          : input.purpose==='EXECUTIVE_LEAD_SENT_NOTIFICATION'
+          ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING',executiveNotificationStatus:'PROCESSING'},data:{executiveNotificationProviderMessageId:providerId(this.sender.id,messageId)}})
+          : input.purpose==='LEAD_SENT_NOTIFICATION'
+          ? await db.message.updateMany({where:{id:input.messageId,senderId:this.sender.id,notificationStatus:'PROCESSING'},data:{notificationProviderMessageId:providerId(this.sender.id,messageId)}})
+          : await db.message.updateMany({ where: { id: input.messageId, senderId: this.sender.id, status: 'PROCESSING' }, data: { providerMessageId: providerId(this.sender.id, messageId) } });
+        if (!claimed.count) throw new AppError(409, 'This message was cancelled or is no longer processing.', 'WORK_CANCELLED');
+      }
     }
     await assertMessageSubmission(input,this.sender.id);
     if(session.stopped||!session.connected||sessions.get(this.sender.id)!==session||session.socket!==socket)throw new AppError(409,'WhatsApp is reconnecting; outgoing questions remain queued.','DISCONNECTED');
     try {
-      // WhatsApp can request a short protocol retry after the processing row is
-      // removed. Keep its body in bounded RAM only, never in lasting storage.
+      // Text retries use bounded RAM. Media retries are added only after the
+      // SDK returns uploaded-media metadata; never retain the raw attachment.
       for(const [id,recent] of session.recentMessages)if(recent.expiresAt<=Date.now())session.recentMessages.delete(id);
-      session.recentMessages.set(messageId,{body:input.body,...(preparedPoll?{content:preparedPoll.content}:{}),expiresAt:Date.now()+10*60000});
+      if(!attachment)session.recentMessages.set(messageId,{body:input.body,...(preparedPoll?{content:preparedPoll.content}:{}),expiresAt:Date.now()+10*60000});
       while(session.recentMessages.size>500)session.recentMessages.delete(session.recentMessages.keys().next().value!);
-      const message = await socket.sendMessage(recipient.jid, preparedPoll?{poll:preparedPoll.poll}:{ text: input.body, linkPreview: null }, { messageId });
+      const content:AnyMessageContent=attachment?attachment.mimeType.startsWith('image/')?{image:Buffer.from(attachment.data),mimetype:attachment.mimeType,caption:input.body}:attachment.mimeType==='video/mp4'?{video:Buffer.from(attachment.data),mimetype:attachment.mimeType,caption:input.body}:{document:Buffer.from(attachment.data),mimetype:attachment.mimeType,fileName:attachment.filename,caption:input.body}:preparedPoll?{poll:preparedPoll.poll}:{text:input.body,linkPreview:null};
+      const message = await socket.sendMessage(recipient.jid, content, { messageId });
       if (message?.key.id !== messageId) throw new Error('Missing submission identifier');
+      if(attachment&&message.message&&(message.message.imageMessage||message.message.videoMessage||message.message.documentMessage)){
+        try{
+          if(proto.Message.encode(message.message).finish().byteLength<=256*1024){
+            const mediaEntries=[...session.recentMessages].filter(([,recent])=>!!recent.mediaRecipient);
+            if(mediaEntries.length>=50)session.recentMessages.delete(mediaEntries[0][0]);
+            session.recentMessages.set(messageId,{body:'',content:message.message,mediaRecipient:recipient.jid,expiresAt:Date.now()+10*60000});
+            while(session.recentMessages.size>500)session.recentMessages.delete(session.recentMessages.keys().next().value!);
+          }
+        }catch{/* Retry caching must not change an accepted submission. */}
+      }
       return { id: providerId(this.sender.id, messageId), status: 'SUBMITTED' as const };
     } catch {
       throw new UncertainDelivery('WhatsApp submission outcome is uncertain. Check the linked account before resending.');
