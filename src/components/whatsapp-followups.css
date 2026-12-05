@@ -65,6 +65,10 @@
 .wf-lead small { color: #8493a6; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .wf-lead .wf-state { justify-self: start; }
 .wf-lead .btn { min-height: 36px; padding: 7px 11px; font-size: 11px; }
+.wf-lead > .wf-lead-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.wf-delete { gap: 18px; }
+.wf-delete > p { margin: 0; font-size: 13px; line-height: 1.8; }
+.wf-delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .wf-stepper { display: flex; flex-wrap: wrap; gap: 7px; margin: 5px 0 22px; padding-bottom: 16px; border-bottom: 1px solid #e8eef4; }
 .wf-stepper span { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: #95a1b0; }
 .wf-stepper span[aria-current=step] { color: #217b64; font-weight: 700; }
@@ -187,7 +191,7 @@
   .wf-lead { grid-template-columns: minmax(0, 1fr) auto; gap: 14px; padding: 17px; }
   .wf-lead > div:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
   .wf-lead > div:nth-child(3) { grid-column: 1; grid-row: 3; }
-  .wf-lead > .btn { grid-column: 2; grid-row: 3; }
+  .wf-lead > .wf-lead-actions { grid-column: 2; grid-row: 3; flex-direction: column; }
   .wf-two-fields, .wf-detail-facts { grid-template-columns: minmax(0, 1fr); }
   .wf-ad-map { grid-template-columns: minmax(0, 1fr) auto; }
   .wf-ad-map > .field:first-child { grid-column: 1 / -1; }

@@ -13,6 +13,7 @@ import { WhatsAppDestinationPicker } from './whatsapp-destination-picker';
 import './whatsapp-followups.css';
 
 type Props={accounts:WhatsAppAccount[];workerRunning:boolean;workerMessage?:string|null};
+type DeleteTarget={kind:'rule';rule:FollowupRule}|{kind:'lead';lead:FollowupConversation;fromDetail?:boolean};
 const message=(error:unknown)=>error instanceof Error?error.message:'Please try again.';
 const questionStates:Record<FollowupConversation['status'],string>={ASKING:'Sending question',WAITING_ANSWER:'Waiting for answer',COMPLETED:'Questions complete',PAUSED:'Paused',OPTED_OUT:'Opted out',NEEDS_REVIEW:'Needs review'};
 const sharingStates:Record<FollowupConversation['forwardStatus'],string>={NOT_READY:'Not shared yet',QUEUED:'Sharing queued',SUBMITTED:'Shared with recipient',FAILED:'Sharing failed',UNCERTAIN:'Sharing needs review'};
@@ -50,18 +51,24 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
   const [testChanging,setTestChanging]=useState<string|null>(null);
   const [editor,setEditor]=useState<FollowupRule|'new'|null>(null);
   const [selectedConversation,setSelectedConversation]=useState<string|null>(null);
+  const [deleteTarget,setDeleteTarget]=useState<DeleteTarget|null>(null);
+  const [deleteBusy,setDeleteBusy]=useState(false);
+  const [deleteError,setDeleteError]=useState('');
+  const deleting=useRef(false);
+  const deletePanel=useRef<HTMLDivElement|null>(null);
   const generation=useRef(0);
   const request=useRef<AbortController|null>(null);
   const query=new URLSearchParams({page:String(page)});
   if(ruleFilter)query.set('ruleId',ruleFilter);
   if(statusFilter)query.set('status',statusFilter);
   const endpoint=`simple/whatsapp-followups?${query}`;
-  const reload=useCallback(async()=>{
+  const reload=useCallback(async(nextEndpoint?:string)=>{
+    if(deleting.current)return;
     const version=++generation.current;
     request.current?.abort();
     const controller=new AbortController();request.current=controller;
     try{
-      const result=await api<FollowupState>(endpoint,'GET',undefined,controller.signal);
+      const result=await api<FollowupState>(nextEndpoint||endpoint,'GET',undefined,controller.signal);
       if(!controller.signal.aborted&&version===generation.current){setData(result);setLoadError('');}
     }catch(error){if(!controller.signal.aborted&&version===generation.current)setLoadError(message(error));}
     finally{if(version===generation.current)setLoading(false);}
@@ -72,9 +79,14 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
     setLoading(true);void tick();
     return()=>{active=false;clearTimeout(timer);generation.current++;request.current?.abort();};
   },[reload]);
+  useEffect(()=>{
+    if(!deleteTarget)return;
+    const frame=requestAnimationFrame(()=>deletePanel.current?.querySelector<HTMLButtonElement>('[data-delete-cancel]')?.focus());
+    return()=>cancelAnimationFrame(frame);
+  },[deleteTarget]);
 
   async function toggleRule(rule:FollowupRule){
-    if(changing||testChanging)return;
+    if(changing||testChanging||deleting.current)return;
     setChanging(rule.id);setError('');setNotice('');
     try{
       await api(`simple/whatsapp-followups/${encodeURIComponent(rule.id)}/enabled`,'PUT',{enabled:!rule.enabled});
@@ -84,7 +96,7 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
   }
 
   async function toggleTestMode(rule:FollowupRule){
-    if(changing||testChanging)return;
+    if(changing||testChanging||deleting.current)return;
     const testMode=!rule.testMode;
     setTestChanging(rule.id);setError('');setNotice('');
     try{
@@ -95,11 +107,42 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
     }catch(error){setError(message(error));}finally{setTestChanging(null);}
   }
 
+  function confirmDelete(target:DeleteTarget){
+    if(changing||testChanging||deleting.current)return;
+    setDeleteError('');setDeleteTarget(target);
+    if(target.kind==='lead'&&target.fromDetail)setSelectedConversation(null);
+  }
+  function closeDelete(){
+    if(deleting.current)return;
+    if(deleteTarget?.kind==='lead'&&deleteTarget.fromDetail)setSelectedConversation(deleteTarget.lead.id);
+    setDeleteTarget(null);setDeleteError('');
+  }
+  async function remove(){
+    if(!deleteTarget||deleting.current)return;
+    const target=deleteTarget;
+    deleting.current=true;setDeleteBusy(true);setDeleteError('');setNotice('');
+    generation.current++;request.current?.abort();
+    try{
+      const path=target.kind==='rule'?encodeURIComponent(target.rule.id):`conversations/${encodeURIComponent(target.lead.id)}`;
+      await api(`simple/whatsapp-followups/${path}`,'DELETE');
+      generation.current++;request.current?.abort();
+      setData(current=>current?{...current,rules:target.kind==='rule'?current.rules.filter(rule=>rule.id!==target.rule.id):current.rules,conversations:current.conversations.filter(lead=>target.kind==='rule'?lead.ruleId!==target.rule.id:lead.id!==target.lead.id)}:current);
+      const nextFilter=target.kind==='rule'&&ruleFilter===target.rule.id?'':ruleFilter;
+      setRuleFilter(nextFilter);setPage(1);setSearch('');setDeleteTarget(null);setSelectedConversation(null);
+      if(target.kind==='rule'&&typeof editor==='object'&&editor?.id===target.rule.id)setEditor(null);
+      const params=new URLSearchParams({page:'1'});if(nextFilter)params.set('ruleId',nextFilter);if(statusFilter)params.set('status',statusFilter);
+      deleting.current=false;
+      await reload(`simple/whatsapp-followups?${params}`);
+      setNotice(target.kind==='rule'?'Follow-up and its incoming leads deleted. Pending messages stopped.':'Lead deleted. Pending follow-up messages stopped.');
+    }catch(error){setDeleteError(message(error));}
+    finally{deleting.current=false;setDeleteBusy(false);}
+  }
+
   const conversations=(data?.conversations||[]).filter(conversation=>`${conversation.name} ${conversation.phone} ${conversation.project}`.toLowerCase().includes(search.trim().toLowerCase()));
   return <section className="whatsapp-followups">
     <div className="wf-heading">
       <div><Link className="simple-back" href="/dashboard"><ArrowLeft size={15}/>Dashboard</Link><h1>WhatsApp lead follow-ups</h1><p>Welcome incoming leads, collect their answers one question at a time, and share the lead with your team.</p></div>
-      <Button variant="primary" disabled={!data||!accounts.length} onClick={()=>{setNotice('');setEditor('new');}}><Plus size={17}/>Create follow-up</Button>
+      <Button variant="primary" disabled={!data||!accounts.length||deleteBusy} onClick={()=>{setNotice('');setEditor('new');}}><Plus size={17}/>Create follow-up</Button>
     </div>
     <div className="wf-explainer" aria-label="How WhatsApp follow-ups work"><span><MessageCircle size={16}/>Match ad automatic message</span><ArrowRight size={14}/><span>Greeting</span><ArrowRight size={14}/><span><ListChecks size={16}/>Ask, then wait for each answer</span><ArrowRight size={14}/><span><Send size={15}/>Share with your team</span></div>
     <p className="wf-note">Use multiple ad follow-ups on the same WhatsApp number. With Test mode off, a new lead starts only the active flow matching the ad’s automatic message; unmatched leads receive no follow-up. With Test mode on, any new incoming direct message can start a real follow-up. Old chat history and groups are not contacted.</p>
@@ -119,12 +162,12 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
             <div className="wf-trigger"><strong>Ad automatic message to match</strong><p>{rule.triggerMessage||'Add the ad’s automatic message before activating this flow.'}</p></div>
             <p className="wf-card-copy">{rule.recipients.map(recipient=>`${recipient.name} (${recipient.leadCount} ${recipient.leadCount===1?'lead':'leads'})`).join(' → ')}{rule.recipients.length>1?' → repeat':''}</p>
             <div className={`wf-test-mode ${rule.testMode?'enabled':''}`}>
-              <div className="wf-test-mode-heading"><strong>Test mode <span>{rule.testMode?'ON':'OFF'}</span></strong><button type="button" className="wf-test-switch" role="switch" aria-label="Test mode" aria-checked={!!rule.testMode} aria-describedby={`followup-test-mode-${rule.id}`} aria-busy={testChanging===rule.id} disabled={!!changing||!!testChanging} onClick={()=>void toggleTestMode(rule)}><span/></button></div>
+              <div className="wf-test-mode-heading"><strong>Test mode <span>{rule.testMode?'ON':'OFF'}</span></strong><button type="button" className="wf-test-switch" role="switch" aria-label="Test mode" aria-checked={!!rule.testMode} aria-describedby={`followup-test-mode-${rule.id}`} aria-busy={testChanging===rule.id} disabled={!!changing||!!testChanging||deleteBusy} onClick={()=>void toggleTestMode(rule)}><span/></button></div>
               <p id={`followup-test-mode-${rule.id}`}>{rule.testMode?'On starts real greetings, questions, and lead sharing for any new incoming direct message.':'Off starts only new leads with a matching ad automatic message.'}</p>
               <small>{rule.enabled?'Flow activation stays separate from this switch.':'This flow is paused. Activate it before testing; this switch does not activate it.'}</small>
             </div>
             {!ready&&<p className="wf-card-copy">Reconnect this account to send greetings, questions, and lead notifications.</p>}
-            <div className="wf-card-actions"><Button disabled={!!changing||!!testChanging} onClick={()=>{setNotice('');setEditor(rule);}}>Edit follow-up</Button><Button variant={rule.enabled?'secondary':'primary'} busy={changing===rule.id} disabled={!!changing||!!testChanging||!rule.enabled&&(!ready||!workerRunning)} onClick={()=>void toggleRule(rule)}>{rule.enabled?<Pause size={15}/>:<Play size={15}/>} {rule.enabled?'Pause follow-up':'Activate follow-up'}</Button><Button variant="ghost" onClick={()=>{setRuleFilter(rule.id);setPage(1);setTab('leads');}}>View leads<ArrowRight size={14}/></Button></div>
+            <div className="wf-card-actions"><Button disabled={!!changing||!!testChanging||deleteBusy} onClick={()=>{setNotice('');setEditor(rule);}}>Edit follow-up</Button><Button variant={rule.enabled?'secondary':'primary'} busy={changing===rule.id} disabled={!!changing||!!testChanging||deleteBusy||!rule.enabled&&(!ready||!workerRunning)} onClick={()=>void toggleRule(rule)}>{rule.enabled?<Pause size={15}/>:<Play size={15}/>} {rule.enabled?'Pause follow-up':'Activate follow-up'}</Button><Button variant="ghost" onClick={()=>{setRuleFilter(rule.id);setPage(1);setTab('leads');}}>View leads<ArrowRight size={14}/></Button><Button variant="danger" disabled={!!changing||!!testChanging||deleteBusy} aria-label={`Delete follow-up ${rule.name}`} onClick={()=>confirmDelete({kind:'rule',rule})}><Trash2 size={15}/>Delete follow-up</Button></div>
           </article>;
         })}</div>
         <p className="wf-note">Create another flow on the same account for each ad’s unique automatic message.</p>
@@ -132,13 +175,21 @@ export function WhatsAppFollowups({accounts,workerRunning,workerMessage}:Props){
         <div className="wf-summary" aria-label="Lead follow-up overview"><span><strong>{data.summary.total}</strong> leads</span><span><strong>{data.summary.waiting}</strong> waiting for answers</span><span><strong>{data.summary.completed}</strong> complete</span><span><strong>{data.summary.needsReview}</strong> need review</span></div>
         <div className="wf-toolbar"><SearchInput value={search} onChange={setSearch} placeholder="Search this page by name, phone or project"/><Select aria-label="Filter leads by follow-up flow" value={ruleFilter} onChange={event=>{setRuleFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All follow-up flows</option>{data.rules.map(rule=><option key={rule.id} value={rule.id}>{rule.name}</option>)}</Select><Select aria-label="Filter leads by question status" value={statusFilter} onChange={event=>{setStatusFilter(event.target.value);setPage(1);setSearch('');}}><option value="">All question statuses</option>{Object.entries(questionStates).map(([status,title])=><option key={status} value={status}>{title}</option>)}</Select></div>
         {!conversations.length?<div className="wf-empty"><MessageCircle size={34}/><h2>{search||ruleFilter||statusFilter?'No matching leads':'Waiting for new enquiries'}</h2><p>{search||ruleFilter||statusFilter?'Try another search or filter.':'Activate a flow, then receive an ad enquiry or send a new direct message to its account while Test mode is on.'}</p></div>:<div className="wf-lead-list">{conversations.map(conversation=><article className="wf-lead" key={conversation.id}>
-          <div><strong>{conversation.name}</strong><small>{conversation.phone}</small></div><div><strong>{conversation.project}</strong><small>{conversation.ruleName} · {dateTime(conversation.startedAt)}</small></div><div><span className={`wf-state ${stateClass(conversation.status)}`}>{questionStates[conversation.status]}</span><small>{answeredCount(conversation)} / {conversation.questions.length} answers · {sharingStates[conversation.forwardStatus]}</small></div><Button onClick={()=>setSelectedConversation(conversation.id)}><Eye size={14}/>View lead</Button>
+          <div><strong>{conversation.name}</strong><small>{conversation.phone}</small></div><div><strong>{conversation.project}</strong><small>{conversation.ruleName} · {dateTime(conversation.startedAt)}</small></div><div><span className={`wf-state ${stateClass(conversation.status)}`}>{questionStates[conversation.status]}</span><small>{answeredCount(conversation)} / {conversation.questions.length} answers · {sharingStates[conversation.forwardStatus]}</small></div><div className="wf-lead-actions"><Button disabled={deleteBusy} onClick={()=>setSelectedConversation(conversation.id)}><Eye size={14}/>View lead</Button><Button variant="danger" disabled={!!changing||!!testChanging||deleteBusy} aria-label={`Delete lead ${conversation.name} (${conversation.phone})`} onClick={()=>confirmDelete({kind:'lead',lead:conversation})}><Trash2 size={14}/>Delete lead</Button></div>
         </article>)}</div>}
         {(data.total>data.pageSize||page>1)&&<div className="wf-pagination"><span>Page {data.page} of {Math.max(1,Math.ceil(data.total/data.pageSize))} · {data.total} leads</span><div className="row"><Button disabled={page<=1||loading} onClick={()=>{setPage(value=>value-1);setSearch('');}}>Previous</Button><Button disabled={page*data.pageSize>=data.total||loading} onClick={()=>{setPage(value=>value+1);setSearch('');}}>Next</Button></div></div>}
       </>}
     </>}
     {editor&&<RuleEditor key={typeof editor==='string'?'new':editor.id} rule={typeof editor==='string'?null:editor} accounts={accounts} onClose={()=>setEditor(null)} onSaved={async()=>{const isNew=editor==='new';setEditor(null);await reload();setNotice(isNew?'Follow-up saved paused. Activate it when you are ready to reply to matching ad enquiries.':'Follow-up saved. New leads use the updated setup; existing conversations keep their current questions.');}}/>}
-    {selectedConversation&&<ConversationDetail id={selectedConversation} onClose={()=>setSelectedConversation(null)} onChanged={reload}/>}
+    {selectedConversation&&<ConversationDetail id={selectedConversation} onClose={()=>setSelectedConversation(null)} onChanged={reload} onDelete={lead=>confirmDelete({kind:'lead',lead,fromDetail:true})}/>}
+    {deleteTarget&&<Modal title={deleteTarget.kind==='rule'?'Delete follow-up?':'Delete lead?'} description={deleteTarget.kind==='rule'?deleteTarget.rule.name:`${deleteTarget.lead.name} · ${deleteTarget.lead.phone}`} onClose={closeDelete}>
+      <div className="whatsapp-followups wf-delete" ref={deletePanel}>
+        <p>{deleteTarget.kind==='rule'?'This permanently removes this follow-up, its incoming leads, answers, and recorded message history. Pending follow-up messages will stop.':'This permanently removes this lead, their answers, and recorded message history. Pending follow-up messages for this lead will stop.'}</p>
+        <p>{deleteTarget.kind==='rule'?'This cannot be undone. Messages already sent in WhatsApp remain in those chats.':deleteTarget.lead.status==='OPTED_OUT'?'Their opt-out will remain in place.':'A future new enquiry can start a fresh follow-up.'}</p>
+        {deleteError&&<p role="alert" className="alert error">{deleteError}</p>}
+        <div className="wf-delete-actions"><Button autoFocus data-delete-cancel disabled={deleteBusy} onClick={closeDelete}>Cancel</Button><Button variant="danger" busy={deleteBusy} onClick={()=>void remove()}><Trash2 size={15}/>{deleteTarget.kind==='rule'?'Delete follow-up':'Delete lead'}</Button></div>
+      </div>
+    </Modal>}
   </section>;
 }
 
@@ -435,7 +486,7 @@ function AdContextDetail({id,accounts,onClose}:{id:string;accounts:WhatsAppAccou
   </div></Modal>;
 }
 
-function ConversationDetail({id,onClose,onChanged}:{id:string;onClose:()=>void;onChanged:()=>Promise<void>}){
+function ConversationDetail({id,onClose,onChanged,onDelete}:{id:string;onClose:()=>void;onChanged:()=>Promise<void>;onDelete:(lead:FollowupConversation)=>void}){
   const [detail,setDetail]=useState<FollowupConversationDetail|null>(null);
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
@@ -474,7 +525,7 @@ function ConversationDetail({id,onClose,onChanged}:{id:string;onClose:()=>void;o
           const answer=detail.answers.find(answer=>answer.questionId===question.id);
           return <div key={question.id} className={`wf-answer ${answer?'answered':''}`}><strong>{index+1}. {question.text}</strong>{question.options&&<div className="wf-answer-options" role="group" aria-label={`Options offered for question ${index+1}`}><small>Multiple choice · one answer</small><ol>{question.options.map((option,optionIndex)=><li key={optionIndex}>{option}</li>)}</ol></div>}{answer?<><p>{answer.answer}</p><small>{dateTime(answer.answeredAt)}</small></>:<small>{detail.status==='OPTED_OUT'?'Not answered · lead opted out':index===detail.questionIndex&&detail.status!=='COMPLETED'?'Waiting for this answer':'Not asked yet'}</small>}</div>;
         })}</div>
-        <div className="wf-detail-actions">{detail.status==='PAUSED'?<Button variant="primary" busy={busy} onClick={()=>void pause(false)}><Play size={15}/>Resume this lead</Button>:['ASKING','WAITING_ANSWER'].includes(detail.status)?<Button busy={busy} onClick={()=>void pause(true)}><Pause size={15}/>Pause this lead</Button>:null}<Button variant="ghost" disabled={busy} onClick={()=>void refresh()}><RefreshCw size={15}/>Refresh lead</Button></div>
+        <div className="wf-detail-actions">{detail.status==='PAUSED'?<Button variant="primary" busy={busy} onClick={()=>void pause(false)}><Play size={15}/>Resume this lead</Button>:['ASKING','WAITING_ANSWER'].includes(detail.status)?<Button busy={busy} onClick={()=>void pause(true)}><Pause size={15}/>Pause this lead</Button>:null}<Button variant="ghost" disabled={busy} onClick={()=>void refresh()}><RefreshCw size={15}/>Refresh lead</Button><Button variant="danger" disabled={busy} aria-label={`Delete lead ${detail.name} (${detail.phone})`} onClick={()=>onDelete(detail)}><Trash2 size={15}/>Delete lead</Button></div>
         {detail.status==='OPTED_OUT'&&<p role="status" className="alert info">This lead opted out. Automatic replies and reminders are stopped.</p>}
         <h3>Conversation activity</h3><div className="wf-activity">{!detail.messages.length?<p className="wf-note">No messages have been recorded for this lead yet.</p>:detail.messages.map(item=><article className={`wf-activity-item ${item.direction==='IN'?'inbound':'outbound'}`} key={item.id}><div className="wf-activity-heading"><strong>{item.direction==='IN'?'Lead':item.kind.replaceAll('_',' ').toLowerCase()}</strong><span className={`wf-state ${stateClass(item.status)}`}>{item.status.replaceAll('_',' ').toLowerCase()}</span></div><p>{item.body}</p><small>{dateTime(item.createdAt)}{item.direction==='OUT'&&item.recipient?` · ${isWhatsAppGroup(item.recipient)?'WhatsApp group':item.recipient}`:''}{item.manuallyConfirmed?' · Confirmed by you':''}</small>{item.error&&<p className="wf-message-error">{item.error}</p>}{item.direction==='OUT'&&['UNCERTAIN','FAILED'].includes(item.status)&&<div className="wf-detail-actions">{item.status==='UNCERTAIN'&&<Button type="button" disabled={busy} onClick={()=>setResolution({id:item.id,resolution:'SENT'})}>Confirm already sent</Button>}<Button type="button" disabled={busy} onClick={()=>setResolution({id:item.id,resolution:'NOT_SENT'})}>{item.status==='UNCERTAIN'?'Confirm not sent and retry':'Retry message'}</Button></div>}{resolution?.id===item.id&&<div className="wf-resolution" role="group" aria-label="Confirm message resolution"><h3><CircleAlert size={17}/>Check WhatsApp before confirming</h3><p>{resolution.resolution==='SENT'?'Confirm that this exact message is already visible in the correct WhatsApp chat. It will be marked submitted without sending again.':'Confirm that this exact message was not sent. SmartLead will queue another sending attempt.'}</p><div className="wf-detail-actions"><Button disabled={busy} onClick={()=>setResolution(null)}>Cancel resolution</Button><Button variant="primary" busy={busy} onClick={()=>void resolve()}>{resolution.resolution==='SENT'?'Mark as already sent':'Confirm not sent and retry now'}</Button></div></div>}</article>)}</div>
       </>}

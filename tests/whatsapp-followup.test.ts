@@ -63,6 +63,110 @@ async function fixture(overrides:Partial<FollowupConfig>={},active=true){
 const maintain=async()=>{await maintainWhatsAppFollowups();await maintainWhatsAppFollowups();};
 const choiceQuestions=[{id:'budget',text:'What is your budget?',options:['Under 50 lakh','50–75 lakh','Above 75 lakh']},{id:'city',text:'Which city are you looking in?'}];
 
+describe('deleting WhatsApp follow-ups and incoming leads',()=>{
+  it('deletes one lead, its incoming messages, outbox and follow-up jobs while preserving other records',async()=>{
+    const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();
+    const lead=await f.conversation(),messages=await db.whatsAppFollowupMessage.findMany({where:{conversationId:lead.id}});
+    await f.incoming({from:'+919800000002'});const other=await f.conversation('+919800000002');
+    const unrelated=await db.job.create({data:{organizationId:f.user.organizationId,type:'TEST_FLOW',entityId:messages[0].id,key:'unrelated-delete-test'}});
+    expect(messages).toHaveLength(5);
+    await expect(f.call(['conversations',lead.id],'DELETE')).resolves.toMatchObject({deleted:true});
+    expect(await db.whatsAppFollowupConversation.findUnique({where:{id:lead.id}})).toBeNull();
+    expect(await db.whatsAppFollowupIncoming.count({where:{conversationId:lead.id}})).toBe(0);
+    expect(await db.whatsAppFollowupMessage.count({where:{conversationId:lead.id}})).toBe(0);
+    expect(await db.job.count({where:{type:'WHATSAPP_FOLLOWUP',entityId:{in:messages.map(message=>message.id)}}})).toBe(0);
+    expect(await db.whatsAppFollowupRule.findUniqueOrThrow({where:{id:f.rule.id}})).toMatchObject({enabled:true});
+    expect(await db.whatsAppFollowupConversation.findUnique({where:{id:other.id}})).not.toBeNull();
+    expect(await db.job.findUnique({where:{id:unrelated.id}})).not.toBeNull();
+    expect(await db.sender.findUnique({where:{id:f.sender.id}})).not.toBeNull();
+    await dispatchFollowupMessage(messages[0].id,f.user.organizationId,f.provider);
+    expect(f.sendMessage).not.toHaveBeenCalled();
+    await expect(f.call(['conversations',lead.id],'DELETE')).rejects.toMatchObject({status:404});
+  });
+
+  it('deletes a flow with all its leads and rotation settings, preserving another flow on the same number',async()=>{
+    const f=await fixture({sendTiming:'IMMEDIATE'});advance();await f.incoming();await f.incoming({from:'+919800000002'});
+    const other=await f.call<FollowupRule>([],'POST',{...f.config,name:'Resort',triggerMessage:'Thanks for your resort enquiry.'});
+    await f.call([other.id,'enabled'],'PUT',{enabled:true});advance();
+    await f.incoming({from:'+919800000003',triggerMessage:other.triggerMessage});
+    const surviving=await db.whatsAppFollowupConversation.findFirstOrThrow({where:{ruleId:other.id}});
+    const cursor=`whatsapp-followup-cursor:${f.rule.id}:extra-revision`;
+    const otherCursor=`whatsapp-followup-cursor:${other.id}:revision`;
+    await db.setting.create({data:{key:cursor,value:{cursor:7}}});await db.setting.create({data:{key:otherCursor,value:{cursor:5}}});
+    await expect(f.call([f.rule.id],'DELETE')).resolves.toMatchObject({deleted:true,deletedLeads:2});
+    expect(await db.whatsAppFollowupRule.findUnique({where:{id:f.rule.id}})).toBeNull();
+    expect(await db.whatsAppFollowupConversation.count({where:{ruleId:f.rule.id}})).toBe(0);
+    expect(await db.whatsAppFollowupIncoming.count()).toBe(1);
+    expect(await db.whatsAppFollowupMessage.count({where:{conversationId:{not:surviving.id}}})).toBe(0);
+    expect(await db.setting.count({where:{key:{startsWith:`whatsapp-followup-cursor:${f.rule.id}:`}}})).toBe(0);
+    expect(await db.setting.findUnique({where:{key:otherCursor}})).not.toBeNull();
+    expect(await db.whatsAppFollowupRule.findUnique({where:{id:other.id}})).not.toBeNull();
+    expect((await f.call<FollowupState>([])).summary.total).toBe(1);
+    await expect(f.call([f.rule.id],'DELETE')).rejects.toMatchObject({status:404});
+  });
+
+  it('requires an administrator in the owning organisation for both delete actions',async()=>{
+    const f=await fixture();advance();await f.incoming();const lead=await f.conversation();
+    const staff=await db.user.create({data:{organizationId:f.user.organizationId,name:'Staff',role:'EMPLOYEE',passwordHash:'unused'}});
+    for(const path of [[f.rule.id],['conversations',lead.id]]){
+      await expect(f.call(path,'DELETE',undefined,f.foreignUser)).rejects.toMatchObject({status:404});
+      await expect(f.call(path,'DELETE',undefined,staff)).rejects.toMatchObject({status:403});
+    }
+    expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    expect(await db.whatsAppFollowupMessage.count()).toBe(2);
+  });
+
+  it('blocks deletion during a provider submission without partially deleting or disabling the flow',async()=>{
+    const f=await fixture();advance();await f.incoming();const lead=await f.conversation(),message=await f.outgoing('GREETING');
+    await db.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'PROCESSING',processingAt:new Date(),sendStartedAt:new Date(),claimToken:'direct:active'}});
+    for(const path of [['conversations',lead.id],[f.rule.id]])await expect(f.call(path,'DELETE')).rejects.toMatchObject({status:409,code:'FOLLOWUP_BUSY'});
+    expect(await db.whatsAppFollowupRule.findUniqueOrThrow({where:{id:f.rule.id}})).toMatchObject({enabled:true});
+    expect(await db.whatsAppFollowupIncoming.count()).toBe(1);expect(await db.whatsAppFollowupMessage.count()).toBe(2);
+    expect(await db.setting.count({where:{key:{startsWith:'whatsapp-followup-deleted-contact:'}}})).toBe(0);
+    await db.whatsAppFollowupMessage.update({where:{id:message.id},data:{status:'UNCERTAIN',claimToken:null}});
+    await expect(f.call([f.rule.id],'DELETE')).resolves.toMatchObject({deleted:true});
+  });
+
+  it('revokes a claimed message before submission and stops a waiting send from reaching WhatsApp',async()=>{
+    const f=await fixture();advance();await f.incoming();const lead=await f.conversation(),message=await f.outgoing('GREETING');
+    let deleting!:Promise<unknown>;
+    const provider={sendMessage:async(input:SendInput)=>{
+      deleting=f.call(['conversations',lead.id],'DELETE');await deleting;
+      await assertFollowupSubmission(input.messageId!,f.sender.id,input.followupClaimToken);
+      throw new Error('A deleted lead must never reach this send');
+    }} as unknown as WhatsAppProvider;
+    await expect(dispatchFollowupMessage(message.id,f.user.organizationId,provider)).rejects.toMatchObject({code:'WORK_CANCELLED'});
+    await expect(deleting).resolves.toMatchObject({deleted:true});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);expect(await db.whatsAppFollowupMessage.count()).toBe(0);
+  });
+
+  it('does not recreate deleted leads from replayed or ordinary messages but accepts a fresh matching enquiry',async()=>{
+    const f=await fixture();advance();const original=await f.incoming();const lead=await f.conversation();advance();
+    await f.call(['conversations',lead.id],'DELETE');advance();
+    await receiveFollowupMessage({...original,receivedAt:Date.now()});
+    await f.incoming({ad:undefined});expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    await f.incoming();expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+    expect((await f.conversation()).id).not.toBe(lead.id);
+  });
+
+  for(const deleteFlow of [false,true])it(`retains opt-outs after deleting ${deleteFlow?'and recreating a flow':'a lead'}`,async()=>{
+      const f=await fixture({testMode:true});advance();await f.incoming();await f.reply('STOP');const lead=await f.conversation();advance();
+      await f.call(deleteFlow?[f.rule.id]:['conversations',lead.id],'DELETE');
+      if(deleteFlow){const replacement=await f.call<FollowupRule>([],'POST',f.config);await f.call([replacement.id,'enabled'],'PUT',{enabled:true});}
+      advance(25*60*60000);await f.incoming();await f.incoming({ad:undefined});
+      expect(await db.whatsAppFollowupConversation.count({where:{senderId:f.sender.id}})).toBe(0);
+      expect(await db.whatsAppFollowupMessage.count({where:{senderId:f.sender.id}})).toBe(0);
+  });
+
+  it('keeps Test mode usable with genuinely newer messages and blocks future-skew replays',async()=>{
+    const f=await fixture({testMode:true});advance();
+    const original=await f.incoming({ad:undefined,timestamp:Date.now()+120000});const lead=await f.conversation();advance();
+    await f.call(['conversations',lead.id],'DELETE');advance();await receiveFollowupMessage({...original,receivedAt:Date.now()});
+    expect(await db.whatsAppFollowupConversation.count()).toBe(0);
+    advance(121000);await f.incoming({ad:undefined});expect(await db.whatsAppFollowupConversation.count()).toBe(1);
+  });
+});
+
 describe('automatic ad message routing',()=>{
   const resortTrigger='Thank you for your Stay booking At resort enquiry with Shubhkadam Resorts! 🌿 Please share your travel dates and number of guests.';
   const greeting=(triggerMessage:string,values:Partial<IncomingWhatsAppMessage>={}):Partial<IncomingWhatsAppMessage>=>({source:'AUTO_GREETING',triggerMessage,body:'',ad:undefined,...values});

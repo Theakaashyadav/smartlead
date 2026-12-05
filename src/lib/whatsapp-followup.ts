@@ -60,6 +60,31 @@ async function uniqueTrigger(tx:Tx,accountId:string,triggerMessage:string,except
   const rules=await tx.whatsAppFollowupRule.findMany({where:{senderId:accountId,...(exceptId?{id:{not:exceptId}}:{})}});
   if(rules.some(rule=>normalizeFollowupTrigger(snapshot(rule.config).triggerMessage||'')===normalizeFollowupTrigger(triggerMessage)))throw new AppError(409,'Another follow-up on this WhatsApp account uses this automatic message. Use a unique message for each follow-up.');
 }
+const contactDeletionKey=(organizationId:string,senderId:string,phone:string)=>`whatsapp-followup-deleted-contact:${hash(`${organizationId}:${senderId}:${phone}`)}`;
+type DeletedContact={deletedAt:number;latestInboundAt:number;optedOut:boolean};
+async function rememberDeletedContacts(tx:Tx,conversations:Conversation[]){
+  for(const conversation of conversations){
+    const key=contactDeletionKey(conversation.organizationId,conversation.senderId,conversation.phone);
+    const previous=(await tx.setting.findUnique({where:{key}}))?.value as DeletedContact|null;
+    await tx.setting.upsert({where:{key},create:{key,value:{deletedAt:Date.now(),latestInboundAt:conversation.lastInboundAt.getTime(),optedOut:conversation.status==='OPTED_OUT'}},update:{value:{deletedAt:Date.now(),latestInboundAt:Math.max(previous?.latestInboundAt||0,conversation.lastInboundAt.getTime()),optedOut:previous?.optedOut===true||conversation.status==='OPTED_OUT'}}});
+  }
+}
+async function deleteConversations(tx:Tx,where:Prisma.WhatsAppFollowupConversationWhereInput,organizationId:string){
+  const conversations=await tx.whatsAppFollowupConversation.findMany({where});
+  const conversationIds=conversations.map(conversation=>conversation.id);
+  if(!conversationIds.length)return 0;
+  const messageWhere={organizationId,conversationId:{in:conversationIds}};
+  if(await tx.whatsAppFollowupMessage.findFirst({where:{...messageWhere,status:'PROCESSING',sendStartedAt:{not:null}},select:{id:true}}))throw new AppError(409,'A follow-up message is being sent. Wait for it to finish, then delete again.','FOLLOWUP_BUSY');
+  // These deletes conflict with the worker's final conversation/message writes:
+  // either its send starts first and deletion waits, or deletion revokes it.
+  await rememberDeletedContacts(tx,conversations);
+  const messages=await tx.whatsAppFollowupMessage.findMany({where:messageWhere,select:{id:true}});
+  if(messages.length)await tx.job.deleteMany({where:{organizationId,type:'WHATSAPP_FOLLOWUP',entityId:{in:messages.map(message=>message.id)}}});
+  await tx.whatsAppFollowupIncoming.deleteMany({where:messageWhere});
+  await tx.whatsAppFollowupMessage.deleteMany({where:messageWhere});
+  await tx.whatsAppFollowupConversation.deleteMany({where:{organizationId,id:{in:conversationIds}}});
+  return conversations.length;
+}
 const answers=(conversation:Conversation)=>(conversation.answers||[]) as unknown as FollowupAnswer[];
 const cleanName=(name:string|null|undefined,phone:string)=>(name||'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150)||phone;
 function render(text:string,conversation:Pick<Conversation,'name'|'project'|'phone'>){return text.replaceAll('{name}',conversation.name===conversation.phone?'there':conversation.name).replaceAll('{project}',conversation.project).replaceAll('{phone}',conversation.phone);}
@@ -222,6 +247,8 @@ export async function receiveFollowupMessage(event:IncomingWhatsAppMessage){
     const creating=!conversation||!!repeat;
     if(creating){
       if(!rule.enabled||selected?.id!==rule.id||!rule.activatedAt||event.timestamp+999<rule.activatedAt.getTime())return;
+      const deleted=(await tx.setting.findUnique({where:{key:contactDeletionKey(sender.organizationId,sender.id,from.data)}}))?.value as DeletedContact|null;
+      if(deleted&&(deleted.optedOut||event.timestamp<=Math.max(deleted.deletedAt,deleted.latestInboundAt)||observed.getTime()<=deleted.deletedAt))return;
       if(await tx.whatsAppFollowupConversation.findFirst({where:{...where,status:'OPTED_OUT'},select:{id:true}}))return;
       conversation=await tx.whatsAppFollowupConversation.create({data:{id:hash(`${rule.id}:${event.messageId}`),organizationId:sender.organizationId,ruleId:rule.id,senderId:sender.id,phone:from.data,name:cleanName(event.name,from.data),project:projectFor(config,event.ad),ad:event.ad?json(whatsappAdEvidence(event.ad,config).ad):null,config:json(config),answers:[],lastInboundAt:timestamp,startedAt:observed}});
     }
@@ -282,8 +309,9 @@ export async function assertFollowupSubmission(id:string,senderId:string,expecte
   if(state.message.claimToken?.startsWith('job:')&&!await db.job.findFirst({where:{type:'WHATSAPP_FOLLOWUP',entityId:id,organizationId:state.message.organizationId,status:'PROCESSING',lockToken:state.message.claimToken.slice(4)},select:{id:true}}))throw new AppError(409,'The worker lost ownership of this follow-up message.','WORK_CANCELLED');
   await gates(state);
   await transact(async tx=>{
-    const conversation=await tx.whatsAppFollowupConversation.findUniqueOrThrow({where:{id:state.conversation.id}});
-    const rule=await tx.whatsAppFollowupRule.findUniqueOrThrow({where:{id:state.rule.id}});
+    const conversation=await tx.whatsAppFollowupConversation.findUnique({where:{id:state.conversation.id}});
+    const rule=await tx.whatsAppFollowupRule.findUnique({where:{id:state.rule.id}});
+    if(!conversation||!rule)throw new AppError(409,'This follow-up message was cancelled.','WORK_CANCELLED');
     if(stopped.has(conversation.status)||!rule.enabled)throw new AppError(409,'This follow-up is paused.','PAUSED');
     if(customerKinds.has(state.message.kind)){
       if(conversation.status==='NEEDS_REVIEW'||Date.now()-conversation.lastInboundAt.getTime()>=windowMs)throw new AppError(409,'This conversation is waiting for review or a new customer reply.','PAUSED');
@@ -400,6 +428,16 @@ async function conversationFor(id:string,organizationId:string){
   if(!conversation)throw new AppError(404,'WhatsApp lead not found.');return conversation;
 }
 async function ruleFor(id:string,organizationId:string){const rule=await db.whatsAppFollowupRule.findFirst({where:{id,organizationId}});if(!rule)throw new AppError(404,'WhatsApp follow-up not found.');return rule;}
+async function kickConversation(id:string,organizationId:string){
+  await transact(async tx=>{
+    const conversation=await tx.whatsAppFollowupConversation.findFirst({where:{id,organizationId}});
+    if(!conversation||stopped.has(conversation.status))return;
+    await lockAccount(tx,conversation.senderId);
+    if(!await tx.whatsAppFollowupRule.findFirst({where:{id:conversation.ruleId,organizationId,enabled:true}}))return;
+    await tx.whatsAppFollowupConversation.update({where:{id:conversation.id},data:{version:{increment:1}}});
+    for(const message of await tx.whatsAppFollowupMessage.findMany({where:{conversationId:id,organizationId,status:'QUEUED'}}))await kick(tx,message);
+  });
+}
 export async function whatsappFollowupAction(path:string[],method:string,request:Request,user:User){
   if(user.role!=='SUPER_ADMIN')throw new AppError(403,'Sign in with the administrator account to manage WhatsApp follow-ups.');
   await ensureWhatsAppFollowupStorage();
@@ -413,6 +451,29 @@ export async function whatsappFollowupAction(path:string[],method:string,request
     const [rules,conversations,total,summary,needsReview]=await Promise.all([db.whatsAppFollowupRule.findMany({where:{organizationId},orderBy:{createdAt:'asc'}}),db.whatsAppFollowupConversation.findMany({where,orderBy:{startedAt:'desc'},skip:(page-1)*25,take:25}),db.whatsAppFollowupConversation.count({where}),db.whatsAppFollowupConversation.groupBy({by:['status'],where:{organizationId},_count:true}),db.whatsAppFollowupConversation.count({where:{organizationId,OR:[{status:'NEEDS_REVIEW'},{forwardStatus:{in:['FAILED','UNCERTAIN']}},{error:{not:null}}]}})]);
     const count=(statuses:string[])=>summary.filter(s=>statuses.includes(s.status)).reduce((sum,s)=>sum+s._count,0);
     return {rules:await Promise.all(rules.map(publicRule)),conversations:await Promise.all(conversations.map(publicConversation)),total,page,pageSize:25,summary:{total:count(summary.map(s=>s.status)),waiting:count(['ASKING','WAITING_ANSWER']),completed:count(['COMPLETED']),needsReview}} satisfies FollowupState;
+  }
+  if(path.length===1&&method==='DELETE'){
+    const rule=await ruleFor(path[0],organizationId);
+    const deletedLeads=await transact(async tx=>{
+      await lockAccount(tx,rule.senderId);
+      const current=await tx.whatsAppFollowupRule.findFirst({where:{id:rule.id,organizationId}});
+      if(!current)throw new AppError(404,'WhatsApp follow-up not found.');
+      const deleted=await deleteConversations(tx,{ruleId:current.id,organizationId},organizationId);
+      await tx.setting.deleteMany({where:{key:{startsWith:`whatsapp-followup-cursor:${current.id}:`}}});
+      await tx.whatsAppFollowupRule.delete({where:{id:current.id}});
+      await tx.auditLog.create({data:{userId:user.id,action:'DELETE_WHATSAPP_FOLLOWUP',entityType:'whatsapp-followup',entityId:current.id}});
+      return deleted;
+    });
+    return {deleted:true,deletedLeads};
+  }
+  if(path[0]==='conversations'&&path.length===2&&method==='DELETE'){
+    const conversation=await conversationFor(path[1],organizationId);
+    await transact(async tx=>{
+      await lockAccount(tx,conversation.senderId);
+      if(!await deleteConversations(tx,{id:conversation.id,organizationId},organizationId))throw new AppError(404,'WhatsApp lead not found.');
+      await tx.auditLog.create({data:{userId:user.id,action:'DELETE_WHATSAPP_FOLLOWUP_LEAD',entityType:'whatsapp-conversation',entityId:conversation.id}});
+    });
+    return {deleted:true};
   }
   if(!path.length&&method==='POST'||path.length===1&&method==='PUT'){
     const body=await input(),config=configSchema.parse(body);
@@ -457,7 +518,7 @@ export async function whatsappFollowupAction(path:string[],method:string,request
       if(!current)throw new AppError(404,'WhatsApp follow-up not found.');
       return tx.whatsAppFollowupRule.update({where:{id:current.id},data:{enabled,...(enabled&&!current.enabled?{activatedAt:new Date()}:{}),version:{increment:1}}});
     });
-    if(enabled)for(const conversation of await db.whatsAppFollowupConversation.findMany({where:{ruleId:rule.id,status:{notIn:['PAUSED','OPTED_OUT']}},take:500}))for(const message of await db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(db,message);
+    if(enabled)for(const conversation of await db.whatsAppFollowupConversation.findMany({where:{ruleId:rule.id,status:{notIn:['PAUSED','OPTED_OUT']}},take:500}))await kickConversation(conversation.id,organizationId);
     await audit(user.id,enabled?'ACTIVATE_WHATSAPP_FOLLOWUP':'PAUSE_WHATSAPP_FOLLOWUP','whatsapp-followup',rule.id);wakeWhatsAppWorker();return publicRule(updated);
   }
   if(path[0]==='conversations'&&path.length===2&&method==='GET'){
@@ -475,7 +536,7 @@ export async function whatsappFollowupAction(path:string[],method:string,request
     const changed=await db.whatsAppFollowupConversation.updateMany({where:{id:conversation.id,organizationId,version:conversation.version,status:conversation.status},data:{version:{increment:1},...(paused?{status:'PAUSED',resumeStatus:conversation.status==='PAUSED'?conversation.resumeStatus:conversation.status}:{status:conversation.resumeStatus||'ASKING',resumeStatus:null})}});
     if(!changed.count)throw new AppError(409,'This lead changed while saving. Reload its latest status before trying again.');
     const updated=await conversationFor(conversation.id,organizationId);
-    if(!paused)for(const message of await db.whatsAppFollowupMessage.findMany({where:{conversationId:conversation.id,status:'QUEUED'}}))await kick(db,message);
+    if(!paused)await kickConversation(conversation.id,organizationId);
     await audit(user.id,paused?'PAUSE_WHATSAPP_LEAD':'RESUME_WHATSAPP_LEAD','whatsapp-conversation',conversation.id);return publicConversation(updated);
   }
   if(path[0]==='messages'&&path[2]==='resolve'&&path.length===3&&method==='PUT'){

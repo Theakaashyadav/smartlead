@@ -20,6 +20,8 @@ The greeting is followed by the first question. Each subsequent question waits f
 
 Reminders are optional and off by default. They are bounded to two per question and stop after an answer, opt-out, pause, or 24 hours without a customer message. Outgoing work is durable and shares the existing send pacing. Duplicate events do not create duplicate leads or sends. Uncertain submissions stop for review: check WhatsApp, then explicitly confirm **Sent** or **Not sent** before retrying. No demo/customer messages are sent merely by deploying this feature.
 
+Use **Delete follow-up** on a flow card to remove the flow and its recorded leads, or **Delete lead** in Incoming leads to remove a single recorded conversation. Confirm the deletion to remove its message history and cancel pending sends. Messages already sent in WhatsApp remain there. If a send is currently being submitted, wait for it to finish before deleting. Deletion preserves opt-outs, so removing a record cannot restart messages to someone who has asked to stop.
+
 Follow-up data uses separate `WhatsAppFollowup*` tables/collections, not Google Sheet lead records. Startup creates the required storage and indexes idempotently, preserving existing sheets, accounts, encryption keys, and sessions. MongoDB and the SQLite demo are both supported.
 
 ## Separate organisations

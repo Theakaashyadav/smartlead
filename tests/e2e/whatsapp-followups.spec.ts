@@ -17,9 +17,9 @@ function conversation(id:string,name:string,status:FollowupConversation['status'
   return {id,ruleId:'saved-flow',ruleName:'Property ad follow-up',accountId:accounts[0].id,name,phone:'+919876543215',project:'Noida Studios',status,forwardStatus:'NOT_READY',questionIndex:status==='WAITING_ANSWER'?1:0,questions:config().questions,answers:status==='WAITING_ANSWER'?[{questionId:'budget',question:'What is your budget?',answer:'Around 50 lakh',answeredAt:iso()}]:[],recipient:null,startedAt:iso(),lastInboundAt:iso(),lastOutboundAt:iso(),ad:{id:'studio-ad',title:'Noida Studio Launch',sourceUrl:'https://www.instagram.com/p/studio-ad/'},error:status==='NEEDS_REVIEW'?'WhatsApp acceptance is uncertain. Check the linked account before continuing.':null,messages:status==='NEEDS_REVIEW'?[{id:'uncertain-question',direction:'OUT',kind:'QUESTION',body:'What is your budget?',status:'UNCERTAIN',recipient:'+919876543215',createdAt:iso(),error:'Acceptance is uncertain.'}]:[{id:`${id}-inquiry`,direction:'IN',kind:'REPLY',body:'Please share more details about the studios.',status:'RECEIVED',recipient:'+919876543215',createdAt:iso(),error:null}]};
 }
 
-async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[];contexts?:WhatsAppAdContextDTO[]}={}){
+async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:FollowupConversationDetail[];contexts?:WhatsAppAdContextDTO[];deleteError?:string;beforeDelete?:()=>Promise<void>}={}){
   const rules=options.rules||[],leads=options.leads||[],contexts=options.contexts||[];
-  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[],adLists:[] as {accountId:string;page:number}[],adDetails:[] as string[],mutations:[] as string[]};
+  const requests={created:[] as FollowupConfig[],updated:[] as FollowupConfig[],deletedRules:[] as string[],deletedLeads:[] as string[],enabled:[] as {id:string;enabled:boolean}[],testMode:[] as {id:string;testMode:boolean}[],paused:[] as {id:string;paused:boolean}[],resolved:[] as {id:string;resolution:'SENT'|'NOT_SENT'}[],contacts:[] as string[],refresh:[] as string[],adLists:[] as {accountId:string;page:number}[],adDetails:[] as string[],mutations:[] as string[]};
   const state={user:{name:'Admin',email:'admin@smartlead.demo'},organization:{id:'followup-ui',name:'Follow-up workspace'},workerRunning:true,workerMessage:null,whatsappLoginMode:'qr',account:accounts[0],accounts,sheets:[]};
   await page.route('**/api/simple/state',route=>route.fulfill({json:{data:state}}));
   await page.route(/\/api\/simple\/contacts(?:\?.*)?$/,route=>{
@@ -27,7 +27,7 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
     return route.fulfill({json:{data:{contacts:contacts[accountId]||[],updatedAt:iso()}}});
   });
   await page.route('**/api/simple/contacts/refresh',route=>{requests.refresh.push(route.request().postDataJSON()?.accountId||'');return route.fulfill({json:{data:{refreshing:true}}});});
-  await page.route(/\/api\/simple\/whatsapp-followups(?:\/[^?]*)?(?:\?.*)?$/,route=>{
+  await page.route(/\/api\/simple\/whatsapp-followups(?:\/[^?]*)?(?:\?.*)?$/,async route=>{
     const url=new URL(route.request().url()),method=route.request().method();
     const path=url.pathname.slice('/api/simple/whatsapp-followups'.length).split('/').filter(Boolean);
     const respond=(data:unknown)=>route.fulfill({json:{data}});
@@ -53,6 +53,13 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
       const value=route.request().postDataJSON() as FollowupConfig;requests.updated.push(value);
       const current=rules.find(rule=>rule.id===path[0]);if(current){Object.assign(current,value,{updatedAt:iso()});return respond(current);}
     }
+    if(path.length===1&&method==='DELETE'){
+      requests.deletedRules.push(path[0]);await options.beforeDelete?.();
+      if(options.deleteError)return route.fulfill({status:409,json:{error:{message:options.deleteError}}});
+      const index=rules.findIndex(rule=>rule.id===path[0]);if(index<0)return route.fulfill({status:404,json:{error:{message:'Follow-up not found'}}});
+      rules.splice(index,1);for(let lead=leads.length-1;lead>=0;lead--)if(leads[lead].ruleId===path[0])leads.splice(lead,1);
+      return respond({deleted:true});
+    }
     if(path.length===2&&path[1]==='enabled'&&method==='PUT'){
       const value=route.request().postDataJSON() as {enabled:boolean};requests.enabled.push({id:path[0],...value});
       const current=rules.find(rule=>rule.id===path[0]);if(current){Object.assign(current,value);return respond(current);}
@@ -64,6 +71,12 @@ async function workspace(page:Page,options:{rules?:FollowupRule[];leads?:Followu
     if(path[0]==='conversations'){
       const lead=leads.find(lead=>lead.id===path[1]);
       if(lead&&path.length===2&&method==='GET')return respond(lead);
+      if(lead&&path.length===2&&method==='DELETE'){
+        requests.deletedLeads.push(lead.id);await options.beforeDelete?.();
+        if(options.deleteError)return route.fulfill({status:409,json:{error:{message:options.deleteError}}});
+        leads.splice(leads.indexOf(lead),1);const current=rules.find(rule=>rule.id===lead.ruleId);if(current)current.conversationCount=Math.max(0,current.conversationCount-1);
+        return respond({deleted:true});
+      }
       if(lead&&path[2]==='paused'&&method==='PUT'){
         const value=route.request().postDataJSON() as {paused:boolean};requests.paused.push({id:lead.id,...value});
         lead.status=value.paused?'PAUSED':'WAITING_ANSWER';return respond(lead);
@@ -311,4 +324,53 @@ for(const resolution of ['SENT','NOT_SENT'] as const)test(`requires explicit con
   expect(f.requests.resolved).toEqual([{id:'uncertain-question',resolution}]);
   await expect(dialog.locator('.wf-activity-item').getByText(resolution==='SENT'?'submitted':'queued',{exact:true})).toBeVisible();
   if(resolution==='SENT')await expect(dialog).toContainText('Confirmed by you');
+});
+
+
+test('confirms follow-up deletion, removes its leads, and clears its selected filter',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  const first=rule(true),second={...rule(),id:'other-flow',name:'Other follow-up',triggerMessage:'A different automatic greeting'};
+  const removed=conversation('remove-with-flow','Removed Guest','WAITING_ANSWER'),retained={...conversation('keep-with-flow','Retained Guest','PAUSED'),ruleId:second.id,ruleName:second.name};
+  const f=await workspace(page,{rules:[first,second],leads:[removed,retained]});await page.goto('/whatsapp-followups');
+  await page.getByRole('article').filter({has:page.getByRole('heading',{name:first.name,exact:true})}).getByRole('button',{name:'View leads',exact:true}).click();
+  await expect(page.getByRole('combobox',{name:'Filter leads by follow-up flow',exact:true})).toHaveValue(first.id);
+  await page.getByRole('button',{name:/Follow-up flows/}).click();
+  await page.getByRole('button',{name:'Delete follow-up '+first.name,exact:true}).click();let dialog=page.getByRole('dialog',{name:'Delete follow-up?',exact:true});
+  await expect(dialog).toContainText('its incoming leads, answers, and recorded message history');await expect(dialog.getByRole('button',{name:'Cancel',exact:true})).toBeFocused();
+  await page.keyboard.press('Escape');await expect(dialog).toHaveCount(0);expect(f.requests.deletedRules).toEqual([]);
+  await page.getByRole('button',{name:'Delete follow-up '+first.name,exact:true}).click();dialog=page.getByRole('dialog',{name:'Delete follow-up?',exact:true});
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await page.screenshot({path:test.info().outputPath('delete-followup-mobile.png'),fullPage:true});
+  await dialog.getByRole('button',{name:'Delete follow-up',exact:true}).click();await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('heading',{name:first.name,exact:true})).toHaveCount(0);await expect(page.getByRole('heading',{name:second.name,exact:true})).toBeVisible();
+  expect(f.requests.deletedRules).toEqual([first.id]);expect(f.leads.map(lead=>lead.id)).toEqual([retained.id]);
+  await page.getByRole('button',{name:/Incoming leads/}).click();await expect(page.getByRole('combobox',{name:'Filter leads by follow-up flow',exact:true})).toHaveValue('');
+  await expect(page.getByRole('article')).toHaveCount(1);await expect(page.getByRole('article')).toContainText(retained.name);await expect(page.getByLabel('Lead follow-up overview')).toContainText('1 leads');
+});
+
+test('deletes an incoming lead only after confirmation and refreshes the remaining lead count',async({page})=>{
+  await page.setViewportSize({width:390,height:844});const first=conversation('delete-row-lead','Delete Row Guest','WAITING_ANSWER'),second=conversation('keep-row-lead','Keep Row Guest','PAUSED');
+  const f=await workspace(page,{rules:[{...rule(true),conversationCount:2}],leads:[first,second]});await page.goto('/whatsapp-followups');await page.getByRole('button',{name:/Incoming leads/}).click();
+  let row=page.getByRole('article').filter({hasText:first.name});await expect(row.getByRole('button',{name:'View lead',exact:true})).toBeVisible();
+  await row.getByRole('button',{name:/Delete lead/}).click();let dialog=page.getByRole('dialog',{name:'Delete lead?',exact:true});
+  await expect(dialog).toContainText(first.name);await expect(dialog).toContainText('A future new enquiry can start a fresh follow-up.');await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
+  expect(f.requests.deletedLeads).toEqual([]);await expect(row).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);await page.screenshot({path:test.info().outputPath('delete-lead-row-mobile.png'),fullPage:true});
+  await row.getByRole('button',{name:/Delete lead/}).click();dialog=page.getByRole('dialog',{name:'Delete lead?',exact:true});await dialog.getByRole('button',{name:'Delete lead',exact:true}).click();
+  await expect(dialog).toHaveCount(0);await expect(row).toHaveCount(0);await expect(page.getByRole('article')).toContainText(second.name);await expect(page.getByLabel('Lead follow-up overview')).toContainText('1 leads');
+  expect(f.requests.deletedLeads).toEqual([first.id]);expect(f.rules).toHaveLength(1);expect(f.rules[0].conversationCount).toBe(1);
+});
+
+test('keeps failed deletions reviewable and blocks dismiss or repeat submission while deleting from lead detail',async({page})=>{
+  const lead=conversation('delete-detail-lead','Opted Out Guest','OPTED_OUT');let finish!:()=>void;
+  const options={rules:[rule(true)],leads:[lead],deleteError:'A WhatsApp message is being sent. Try again after it finishes.',beforeDelete:undefined as undefined|(()=>Promise<void>)};
+  const f=await workspace(page,options);await page.goto('/whatsapp-followups');await page.getByRole('button',{name:/Incoming leads/}).click();await page.getByRole('button',{name:'View lead',exact:true}).click();
+  await page.getByRole('dialog').getByRole('button',{name:/Delete lead/}).click();let dialog=page.getByRole('dialog',{name:'Delete lead?',exact:true});await expect(dialog).toContainText('Their opt-out will remain in place.');
+  await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await expect(page.getByRole('dialog',{name:lead.name,exact:true})).toBeVisible();
+  await page.getByRole('dialog').getByRole('button',{name:/Delete lead/}).click();dialog=page.getByRole('dialog',{name:'Delete lead?',exact:true});await dialog.getByRole('button',{name:'Delete lead',exact:true}).click();
+  await expect(dialog.getByRole('alert')).toContainText(options.deleteError);expect(f.leads).toHaveLength(1);expect(f.requests.deletedLeads).toEqual([lead.id]);
+  options.deleteError='';options.beforeDelete=()=>new Promise<void>(resolve=>{finish=resolve;});
+  await dialog.getByRole('button',{name:'Delete lead',exact:true}).click();await expect.poll(()=>f.requests.deletedLeads.length).toBe(2);
+  await expect(dialog.getByRole('button',{name:'Delete lead',exact:true})).toBeDisabled();await expect(dialog.getByRole('button',{name:'Cancel',exact:true})).toBeDisabled();
+  await page.keyboard.press('Escape');await expect(dialog).toBeVisible();expect(f.requests.deletedLeads).toHaveLength(2);finish();
+  await expect(page.getByRole('dialog')).toHaveCount(0);await expect(page.getByRole('heading',{name:'Waiting for new enquiries',exact:true})).toBeVisible();expect(f.leads).toHaveLength(0);
 });
