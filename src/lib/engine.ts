@@ -23,6 +23,8 @@ import { readRecipientChange, recipientChangeKey, recipientChangeJobKey } from '
 const sourceChecks = new Map<string, string>();
 let nextSendAt = 0;
 let followupSendStreak = 0;
+let assignmentSendStreak = 0;
+let freshSendStreak = 0;
 async function waitForSendInterval(sendDelay:number){
   if(!sendDelay)return;
   const delay=nextSendAt-Date.now();
@@ -38,7 +40,9 @@ export async function enqueue(tx:Prisma.TransactionClient, type:string, entityId
       : ['SEND','NOTIFY'].includes(type)
         ? (await tx.message.findUniqueOrThrow({where:{id:entityId},select:{lead:{select:{sheet:{select:{organizationId:true}}}}}})).lead.sheet
         : (await tx.lead.findUniqueOrThrow({where:{id:entityId},select:{sheet:{select:{organizationId:true}}}})).sheet;
-  return tx.job.upsert({where:{key},create:{key,type,entityId,organizationId:entity.organizationId},update:{}});
+  // Immediate work uses the same clock as drainJobs' due check. Database
+  // defaults can run ahead of the worker clock and postpone a fresh delivery.
+  return tx.job.upsert({where:{key},create:{key,type,entityId,organizationId:entity.organizationId,runAt:new Date()},update:{}});
 }
 export async function transaction<T>(fn:(tx:Prisma.TransactionClient)=>Promise<T>):Promise<T> {
   for(let attempt=0;attempt<5;attempt++) {
@@ -678,6 +682,13 @@ export async function drainJobs(limit=50,sendDelay=0,organizationId?:string,shou
     const candidates=await Promise.all([
       controls.length?db.job.findFirst({where:{...due,type:{in:controls}},orderBy}):null,
       priorityTypes.length?db.job.findFirst({where:{...due,type:{in:priorityTypes}},orderBy}):null,
+      // Paused or deferred SEND retries must not prevent another sheet from
+      // assigning its first lead, even when each drain only takes one job.
+      assignmentSendStreak>=3&&(!types||types.includes('ASSIGN'))?db.job.findFirst({where:{...due,type:'ASSIGN'},orderBy}):null,
+      // Fresh deliveries overtake paused retries, while one retry after four
+      // fresh selections keeps older failures moving across small drains too.
+      freshSendStreak>=4&&(!types||types.includes('SEND'))?db.job.findFirst({where:{...due,type:'SEND',OR:[{attempts:{gt:0}},{error:{not:null}}]},orderBy}):null,
+      !types||types.includes('SEND')?db.job.findFirst({where:{...due,type:'SEND',attempts:0,...(usingSQLite?{error:null}:{OR:[{error:null},{error:{isSet:false}}]})},orderBy}):null,
       !types||types.includes('SEND')?db.job.findFirst({where:{...due,type:'SEND'},orderBy}):null,
       // Start new saves ahead of old failures. Keep one slot in five for due
       // retries so a continuous lead stream still repairs earlier updates.
@@ -690,7 +701,15 @@ export async function drainJobs(limit=50,sendDelay=0,organizationId?:string,shou
       await waitForSendInterval(sendDelay);
       if(!shouldContinue())break;
     }
-    if(await processJob(job.id,job,sendDelay?()=>waitForSendInterval(sendDelay):undefined)){
+    const ran=await processJob(job.id,job,sendDelay?()=>waitForSendInterval(sendDelay):undefined);
+    // Count selections too: a pending recipient change may defer a SEND
+    // without claiming it, and that attempt must still yield to assignments.
+    if(job.type==='SEND'){
+      assignmentSendStreak=Math.min(3,assignmentSendStreak+1);
+      freshSendStreak=job.attempts===0&&job.error==null?Math.min(4,freshSendStreak+1):0;
+    }
+    else if(job.type==='ASSIGN')assignmentSendStreak=0;
+    if(ran){
       processed++;
       if(job.type==='WHATSAPP_FOLLOWUP')followupSendStreak=Math.min(3,followupSendStreak+1);
       else if(job.type==='SEND')followupSendStreak=0;

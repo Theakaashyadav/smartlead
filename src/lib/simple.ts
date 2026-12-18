@@ -284,18 +284,20 @@ export async function simpleAction(path:string[],method:string,request:Request,u
     const sheet=await sheetById(path[1],organizationId);const {enabled}=z.object({enabled:z.boolean()}).parse(await input());
     return transaction(async tx=>{
       await lockSheetWork(tx,sheet.id);
-      const liveSheet=await tx.sheet.findFirst({where:{id:sheet.id,organizationId,...sheetWhere},include:{rule:{include:{recipients:true}}}});
+      const liveSheet=await tx.sheet.findFirst({where:{id:sheet.id,organizationId,...sheetWhere},include:{rule:{include:{recipients:{orderBy:{position:'asc'},include:{employee:true}}}}}});
       if(!liveSheet)throw new AppError(404,'Sheet not found');
       const rule=liveSheet.rule;if(!rule)throw new AppError(400,'Configure distribution settings first');
       const key=recipientChangeKey(sheet.id);
       const pending=readRecipientChange((await tx.setting.findUnique({where:{key}}))?.value);
       if(enabled&&!(pending?.recipients.length||rule.recipients.length))throw new AppError(400,'Choose recipients first.');
+      let resumeWithSavedRecipients=false;
       if(enabled){
         const senderId=pending?.senderId||rule.senderId;
         if(!senderId)throw new AppError(400,'Choose a WhatsApp account first.');
         const account=await tx.sender.findFirst({where:{id:senderId,organizationId,provider:{in:isDemo()?['WEB','DEMO']:['WEB']}}});
         if(!account)throw new AppError(404,'WhatsApp account not found.');
         if(account.status!=='CONNECTED')throw new AppError(409,'Reconnect this sheet\'s WhatsApp account before resuming.');
+        resumeWithSavedRecipients=account.provider==='WEB';
       }
       await tx.distributionRule.update({where:{id:rule.id},data:{enabled}});
       if(pending){
@@ -303,6 +305,18 @@ export async function simpleAction(path:string[],method:string,request:Request,u
         await tx.setting.update({where:{key},data:{value:change}});
         await tx.job.updateMany({where:{type:'RECIPIENTS',entityId:sheet.id,status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
         await tx.job.create({data:{organizationId,type:'RECIPIENTS',entityId:sheet.id,key:recipientChangeJobKey(sheet.id,change.revision)}});
+        return {enabled,pending:true};
+      }
+      if(enabled&&resumeWithSavedRecipients){
+        if(rule.recipients.some(recipient=>recipient.employee.organizationId!==organizationId))throw new AppError(403,'Recipients must belong to this organisation');
+        // Starting is an explicit request to adopt the latest sheet markers,
+        // including cleared Sent Status cells and previously assigned rows.
+        const change:PendingRecipientChange={revision:opaqueToken(),requestedBy:user.id,senderId:rule.senderId!,recipients:rule.recipients.map(recipient=>({name:recipient.employee.name,phone:recipient.employee.phone,leadCount:rule.mode==='BATCH'?Math.max(1,recipient.weight):1})),executiveNotificationPhone:rule.executiveNotificationPhone||null,notificationPhone:rule.notificationPhone||null,enabled:true,requestedAt:new Date().toISOString(),error:null};
+        if(!readRecipientChange(change))throw new AppError(400,'Review this sheet\'s recipients and notification numbers before resuming.');
+        await tx.setting.upsert({where:{key},create:{key,value:change},update:{value:change}});
+        await tx.job.updateMany({where:{type:'RECIPIENTS',entityId:sheet.id,status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
+        await tx.job.create({data:{organizationId,type:'RECIPIENTS',entityId:sheet.id,key:recipientChangeJobKey(sheet.id,change.revision)}});
+        await tx.auditLog.create({data:{userId:user.id,action:'START_SHEET_SENDING',entityType:'sheet',entityId:sheet.id}});
         return {enabled,pending:true};
       }
       if(enabled){
