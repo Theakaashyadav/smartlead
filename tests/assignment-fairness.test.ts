@@ -1,6 +1,6 @@
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {db} from '@/lib/db';
-import {assignLead,drainJobs,synchronizeSheet} from '@/lib/engine';
+import {assignLead,drainJobs,synchronizeSheet,writebackLead} from '@/lib/engine';
 import type {SheetProvider,SourceRow} from '@/lib/google';
 import {clearTestModels} from './database-fixture';
 
@@ -13,6 +13,24 @@ afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers();});
 afterAll(()=>db.$disconnect());
 
 describe('assignment progress during a send backlog',()=>{
+  it('makes immediate delivery and notification jobs due on the worker clock',async()=>{
+    const workerNow=Date.now()-1000;
+    vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(workerNow);
+    const sender=await db.sender.create({data:{organizationId:'legacy',name:'Clock sender',provider:'DEMO',status:'CONNECTED'}});
+    const recipient=await db.employee.create({data:{organizationId:'legacy',name:'Clock recipient',phone:'+919876543211',projects:[]}});
+    const sheet=await db.sheet.create({data:{organizationId:'legacy',name:'Clock sheet',project:'Sales',spreadsheetId:'clock-sheet',connectionType:'SIMPLE_APPS_SCRIPT',columnMapping:{customerName:'Name',mobile:'Phone'},rule:{create:{enabled:true,senderId:sender.id,mode:'BATCH',template:'Lead',notificationPhone:'+919876543218',recipients:{create:{employeeId:recipient.id,position:0,weight:1}}}}}});
+    const rows:SourceRow[]=[{stableId:'clock-row',row:2,values:{customerName:'Clock lead',mobile:'+919800001111'}}];
+    const source:SheetProvider={read:async()=>rows,write:async(_sheet,_id,_metadata,values)=>{Object.assign(rows[0].values,values);}};
+    await synchronizeSheet(sheet.id,source,{refreshQueued:false});
+    expect((await db.job.findFirstOrThrow({where:{type:'ASSIGN'}})).runAt.getTime()).toBeLessThanOrEqual(workerNow);
+    await drainJobs(2,0,'legacy',()=>true,['ASSIGN','SEND']);
+    const message=await db.message.findFirstOrThrow();
+    expect(message.status).toBe('SUBMITTED');
+    await writebackLead(message.leadId,source);
+    expect((await db.job.findFirstOrThrow({where:{type:'NOTIFY'}})).runAt.getTime()).toBeLessThanOrEqual(workerNow);
+    await drainJobs(1,0,'legacy',()=>true,['NOTIFY']);
+    expect((await db.message.findUniqueOrThrow({where:{id:message.id}})).notificationStatus).toBe('SUBMITTED');
+  });
   it('assigns an active sheet after three paused send retries across separate drains',async()=>{
     vi.useFakeTimers({toFake:['Date']});
     const sender=await db.sender.create({data:{organizationId:'legacy',name:'Demo sender',provider:'DEMO',status:'CONNECTED'}});

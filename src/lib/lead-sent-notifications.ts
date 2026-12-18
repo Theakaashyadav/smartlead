@@ -15,7 +15,7 @@ export async function queueLeadSentNotifications(tx:Transaction,messageIds:strin
     if(!claimed.count)continue;
     await tx.message.updateMany({where:{id:message.id,executiveNotificationStatus:'WAITING'},data:{executiveNotificationStatus:'QUEUED'}});
     const key=`notify:lead-sent:${message.id}`;
-    await tx.job.upsert({where:{key},create:{key,type:'NOTIFY',entityId:message.id,organizationId},update:{}});
+    await tx.job.upsert({where:{key},create:{key,type:'NOTIFY',entityId:message.id,organizationId,runAt:new Date()},update:{}});
   }
 }
 

@@ -40,7 +40,9 @@ export async function enqueue(tx:Prisma.TransactionClient, type:string, entityId
       : ['SEND','NOTIFY'].includes(type)
         ? (await tx.message.findUniqueOrThrow({where:{id:entityId},select:{lead:{select:{sheet:{select:{organizationId:true}}}}}})).lead.sheet
         : (await tx.lead.findUniqueOrThrow({where:{id:entityId},select:{sheet:{select:{organizationId:true}}}})).sheet;
-  return tx.job.upsert({where:{key},create:{key,type,entityId,organizationId:entity.organizationId},update:{}});
+  // Immediate work uses the same clock as drainJobs' due check. Database
+  // defaults can run ahead of the worker clock and postpone a fresh delivery.
+  return tx.job.upsert({where:{key},create:{key,type,entityId,organizationId:entity.organizationId,runAt:new Date()},update:{}});
 }
 export async function transaction<T>(fn:(tx:Prisma.TransactionClient)=>Promise<T>):Promise<T> {
   for(let attempt=0;attempt<5;attempt++) {
