@@ -5,6 +5,8 @@ import { sheetProvider, sourceFingerprint, type SheetProvider, type SourceRow } 
 import { MANAGED, feedbackSchema } from './validation';
 import { sheetAlreadySent, sheetSaysSent, SUCCESSFUL_SEND_STATUSES } from './delivery';
 import { saveFeedback, transaction } from './engine';
+import {lockSheetWork} from './sheet-work';
+import {recipientChangeKey,readRecipientChange} from './recipient-change';
 
 export function temporaryLeadStorage(sheet:Pick<Sheet,'connectionType'>){
   return process.env.LEAD_STORAGE_MODE!=='permanent'&&sheet.connectionType!=='DEMO';
@@ -135,6 +137,12 @@ export async function hydrateTemporaryFeedback(leadId:string,provider?:SheetProv
 
 export async function purgeCompletedLead(leadId:string,observed?:SourceRow){
   return transaction(async tx=>{
+    const identity=await tx.lead.findUnique({where:{id:leadId},select:{sheetId:true}});
+    if(!identity)return false;
+    await lockSheetWork(tx,identity.sheetId);
+    // Keep the processing graph stable while a saved selection reads and
+    // reapplies source rows. A late cleanup must not erase a reopened row.
+    if(readRecipientChange((await tx.setting.findUnique({where:{key:recipientChangeKey(identity.sheetId)}}))?.value))return false;
     const lead=await tx.lead.findUnique({where:{id:leadId},include:{sheet:true,messages:true,assignments:{include:{tokens:true}}}});
     if(!lead||!temporaryLeadStorage(lead.sheet)||lead.writebackStatus!=='SYNCED'||lead.redactedAt)return false;
     if(!sheetAlreadySent(lead.managedSnapshot))return false;

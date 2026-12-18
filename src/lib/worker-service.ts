@@ -106,6 +106,7 @@ export function startWorkerService({closeDatabase=false}={}){
         socketWhatsApp()?loop('restore',restore,15000):restore(),
         loop('connect',()=>drainJobs(10,0,undefined,()=>!stopping(),['CONNECT']),WORKER_IDLE_MS,true),
         loop('disconnect',()=>drainJobs(10,0,undefined,()=>!stopping(),['DISCONNECT']),WORKER_IDLE_MS,true),
+        loop('recipients',()=>drainJobs(5,0,undefined,()=>!stopping(),['RECIPIENTS']),WORKER_IDLE_MS),
         loop('send',()=>drainJobs(100,SEND_INTERVAL_MS,undefined,()=>!stopping(),['ASSIGN','SEND','NOTIFY','TEST_FLOW','WHATSAPP_FOLLOWUP']),WORKER_IDLE_MS),
         loop('sheets',async()=>{
           const maintenance=Date.now()-maintainedAt>=60000;

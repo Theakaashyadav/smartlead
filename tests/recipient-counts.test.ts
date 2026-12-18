@@ -1,6 +1,6 @@
 import {afterAll,beforeEach,describe,expect,it,vi} from 'vitest';
 import {db} from '@/lib/db';
-import {assignLead,dispatchMessage,synchronizeSheet,writebackLead} from '@/lib/engine';
+import {assignLead,dispatchMessage,processPendingRecipientChange,synchronizeSheet,writebackLead} from '@/lib/engine';
 import {simpleAction} from '@/lib/simple';
 import {dispatchLeadSentNotification} from '@/lib/lead-sent-notifications';
 import {clearTestModels} from './database-fixture';
@@ -19,7 +19,11 @@ async function fixture(){
   const people=[{name:'First person',phone:'+919876543210',leadCount:2},{name:'Second person',phone:'+919876543211',leadCount:1}];
   const rows:SourceRow[]=Array.from({length:6},(_,index)=>({stableId:`lead-${index}`,row:index+2,values:{customerName:`Customer ${index}`,mobile:`+91980000000${index}`}}));
   const source:SheetProvider={read:vi.fn(async()=>rows),write:vi.fn(async(_sheet,id,_metadata,values)=>{Object.assign(rows.find(row=>row.stableId===id)!.values,values);})};
-  const select=(recipients:unknown,notifications:{executiveNotificationPhone?:string;notificationPhone?:string}={})=>simpleAction(['sheets',sheet.id,'recipients'],'PUT',new Request('http://localhost/api/simple',{method:'PUT',body:JSON.stringify({recipients,...notifications})}),admin,source);
+  const select=async(recipients:unknown,notifications:{executiveNotificationPhone?:string;notificationPhone?:string}={})=>{
+    const saved=await simpleAction(['sheets',sheet.id,'recipients'],'PUT',new Request('http://localhost/api/simple',{method:'PUT',body:JSON.stringify({recipients,...notifications})}),admin,source);
+    await processPendingRecipientChange(sheet.id,source);
+    return saved;
+  };
   await synchronizeSheet(sheet.id,source);
   const leads=await db.lead.findMany({where:{sheetId:sheet.id},orderBy:{sourceRow:'asc'}});
   const queued=()=>db.message.findMany({where:{lead:{sheetId:sheet.id},status:'QUEUED'},orderBy:{lead:{sourceRow:'asc'}}});

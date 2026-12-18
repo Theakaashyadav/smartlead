@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '@/lib/db';
 import { clearTestModels } from './database-fixture';
 import { AppError, decrypt, hash, signedFeedbackToken } from '@/lib/security';
-import { getFeedbackAccess, processJob, synchronizeSheet, updateLeadSheetNow, writebackLead } from '@/lib/engine';
+import { getFeedbackAccess, processJob, processPendingRecipientChange, synchronizeSheet, updateLeadSheetNow, writebackLead } from '@/lib/engine';
 import * as google from '@/lib/google';
 import type { SheetProvider, SourceRow } from '@/lib/google';
 import { DEFAULT_TEMPLATE } from '@/lib/validation';
@@ -109,6 +109,7 @@ describe('temporary lead processing',()=>{
     await db.sender.update({where:{id:f.sender.id},data:{provider:'WEB'}});
     const owner=await db.user.create({data:{organizationId:'legacy',name:'Owner',email:'owner@test.invalid',passwordHash:'fixture',role:'SUPER_ADMIN'}});
     await simpleAction(['sheets',f.sheet.id,'recipients'],'PUT',new Request('http://localhost',{method:'PUT',body:JSON.stringify({recipients:[{name:'Aman',phone:f.employee.phone}]})}),owner,f.provider);
+    await processPendingRecipientChange(f.sheet.id,f.provider);
     await expect(getFeedbackAccess(f.token)).rejects.toMatchObject({status:410});expect(await db.job.count({where:{type:'ASSIGN',status:'PENDING'}})).toBe(1);
   });
   it('removes expired lookups and old completed housekeeping records without touching connections',async()=>{

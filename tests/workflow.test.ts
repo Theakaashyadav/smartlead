@@ -4,7 +4,7 @@ import { db } from '@/lib/db';
 import { AppError, checkOrigin, decrypt, encrypt, hash, passwordHash, signedFeedbackToken, verifyFeedbackSignature, verifyPassword } from '@/lib/security';
 import { chooseRecipients } from '@/lib/distribution';
 import { DEFAULT_TEMPLATE, feedbackSchema, MANAGED, ruleSchema } from '@/lib/validation';
-import { assignLead, dispatchMessage, drainJobs, enqueue, getFeedbackAccess, refreshSimpleQueuedMessages, saveFeedback, synchronizeSheet, writebackLead } from '@/lib/engine';
+import { assignLead, dispatchMessage, drainJobs, enqueue, getFeedbackAccess, processPendingRecipientChange, refreshSimpleQueuedMessages, saveFeedback, synchronizeSheet, writebackLead } from '@/lib/engine';
 import { DemoSheetsProvider, GoogleSheetsProvider, type SourceRow, type SheetProvider } from '@/lib/google';
 import { DemoWhatsAppProvider, UncertainDelivery, WebWhatsAppProvider, registerWebClient } from '@/lib/whatsapp';
 import { leadScope } from '@/lib/permissions';
@@ -393,6 +393,7 @@ describe('durable end-to-end workflow',()=>{
     await db.sender.create({data:{organizationId:'legacy',id:'web',name:'WhatsApp',provider:'WEB',status:'CONNECTED'}});
     const selected=[{name:'Selected contact',phone:'+919876543210'},{name:'New conversation',phone:'+919876543219'}];
     await simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000/api/simple/sheets/sheet/recipients',{method:'PUT',body:JSON.stringify({recipients:selected})}),admin,new DemoSheetsProvider());
+    await processPendingRecipientChange('sheet',new DemoSheetsProvider());
     const rule=await db.distributionRule.findUniqueOrThrow({where:{sheetId:'sheet'},include:{recipients:{orderBy:{position:'asc'},include:{employee:true}}}});
     expect(rule.enabled).toBe(true);expect(rule.senderId).toBe('web');expect(rule.recipients.map(r=>r.employee.phone)).toEqual(selected.map(p=>p.phone));
     await synchronizeSheet('sheet',new DemoSheetsProvider());const lead=await db.lead.findFirstOrThrow();await assignLead(lead.id);
@@ -401,6 +402,7 @@ describe('durable end-to-end workflow',()=>{
     await expect(dispatchMessage(pending.id,mock)).rejects.toThrow(/paused/);expect(send).not.toHaveBeenCalled();expect((await db.message.findUniqueOrThrow({where:{id:pending.id}})).status).toBe('QUEUED');
     const state=await simpleAction(['state'],'GET',new Request('http://localhost:3000'),admin) as any;expect(state.sheets).toHaveLength(1);expect(state.account.id).toBe('web');
     await simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000',{method:'PUT',body:JSON.stringify({recipients:[selected[1]]})}),admin,new DemoSheetsProvider());
+    await processPendingRecipientChange('sheet',new DemoSheetsProvider());
     expect((await db.message.findUniqueOrThrow({where:{id:pending.id}})).status).toBe('CANCELLED');
     await assignLead(lead.id);const replacement=await db.message.findFirstOrThrow({where:{leadId:lead.id,status:'QUEUED'}});expect(replacement.recipient).toBe(selected[1].phone);
     expect(await db.assignment.count({where:{leadId:lead.id,active:true,isPrimary:true}})).toBe(1);
@@ -410,7 +412,11 @@ describe('durable end-to-end workflow',()=>{
     await db.sheet.update({where:{id:'sheet'},data:{connectionType:'SIMPLE_SERVICE_ACCOUNT'}});
     await db.sender.create({data:{organizationId:'legacy',id:'web',name:'WhatsApp',provider:'WEB',status:'CONNECTED'}});
     const recipients=[{name:'Lead recipient',phone:'+919876543210',leadCount:2}];
-    const select=(notificationPhone?:string|null,executiveNotificationPhone?:string|null)=>simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000',{method:'PUT',body:JSON.stringify({recipients,notificationPhone,executiveNotificationPhone})}),admin,new DemoSheetsProvider());
+    const select=async(notificationPhone?:string|null,executiveNotificationPhone?:string|null)=>{
+      const saved=await simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000',{method:'PUT',body:JSON.stringify({recipients,notificationPhone,executiveNotificationPhone})}),admin,new DemoSheetsProvider());
+      await processPendingRecipientChange('sheet',new DemoSheetsProvider());
+      return saved;
+    };
     await select('9876543218','98765 43216');
     expect(await db.distributionRule.findUniqueOrThrow({where:{sheetId:'sheet'}})).toMatchObject({notificationPhone:'+919876543218',executiveNotificationPhone:'+919876543216'});
     await synchronizeSheet('sheet',new DemoSheetsProvider());const lead=await db.lead.findFirstOrThrow();await assignLead(lead.id);
@@ -437,7 +443,11 @@ describe('durable end-to-end workflow',()=>{
     await db.sheet.update({where:{id:'sheet'},data:{connectionType:'SIMPLE_SERVICE_ACCOUNT'}});
     await db.sender.create({data:{organizationId:'legacy',id:'web',name:'WhatsApp',provider:'WEB',status:'CONNECTED'}});
     const people=[0,1,2].map(i=>({name:`Employee ${i}`,phone:`+91987654321${i}`}));
-    const select=(recipients:typeof people)=>simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000',{method:'PUT',body:JSON.stringify({recipients})}),admin,new DemoSheetsProvider());
+    const select=async(recipients:typeof people)=>{
+      const saved=await simpleAction(['sheets','sheet','recipients'],'PUT',new Request('http://localhost:3000',{method:'PUT',body:JSON.stringify({recipients})}),admin,new DemoSheetsProvider());
+      await processPendingRecipientChange('sheet',new DemoSheetsProvider());
+      return saved;
+    };
     await select([people[0]]);await synchronizeSheet('sheet',new DemoSheetsProvider());
     const leads=await db.lead.findMany({orderBy:{sourceRow:'asc'}});
     for(const lead of leads)await assignLead(lead.id);
