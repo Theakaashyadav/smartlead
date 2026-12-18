@@ -40,7 +40,7 @@ describe('assignment progress during a send backlog',()=>{
     const paused=await makeSheet('Old public sheet','SIMPLE_PUBLIC');
     await synchronizeSheet(paused.id,source('old',8),{refreshQueued:false});
     const oldLeads=await db.lead.findMany({where:{sheetId:paused.id}});
-    for(const lead of oldLeads)await assignLead(lead.id);
+    await drainJobs(oldLeads.length,0,'legacy',()=>true,['ASSIGN']);
     await db.job.deleteMany({where:{type:'ASSIGN',entityId:{in:oldLeads.map(lead=>lead.id)}}});
     await db.distributionRule.update({where:{sheetId:paused.id},data:{enabled:false}});
     await db.job.updateMany({where:{type:'SEND'},data:{runAt:new Date(Date.now()-10000),error:'Automatic sending is paused'}});
