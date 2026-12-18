@@ -8,7 +8,7 @@ import { chooseRecipients } from './distribution';
 import { UncertainDelivery, whatsappProvider, type WhatsAppProvider } from './whatsapp';
 import { socketWhatsApp } from './whatsapp-mode';
 import { wakeWhatsAppWorker } from './whatsapp-worker-wake';
-import { simpleLeadMessage } from './simple-shared';
+import { simpleLeadMessage, SIMPLE_TEMPLATE } from './simple-shared';
 import { feedbackBaseURL } from './feedback-url';
 import { organizationSettingKey } from './organizations';
 import { sheetPollSeconds } from './automation-policy';
@@ -18,6 +18,7 @@ import { dispatchTestLeadFlow } from './test-lead-flow';
 import { dispatchFollowupMessage } from './whatsapp-followup';
 import { assertSheetWork, cancelledSheetWork, lockSheetWork } from './sheet-work';
 import { cacheTemporarySource, hydrateTemporaryFeedback, invalidateTemporarySource, purgeCompletedLead, readTemporaryFeedback, sheetOutputHash, temporaryFeedbackLink, temporaryLeadStorage } from './temporary-leads';
+import { readRecipientChange, recipientChangeKey, recipientChangeJobKey } from './recipient-change';
 
 const sourceChecks = new Map<string, string>();
 let nextSendAt = 0;
@@ -45,6 +46,21 @@ export async function transaction<T>(fn:(tx:Prisma.TransactionClient)=>Promise<T
     catch(error){const code=(error as {code?:string}).code;if(!['P2034','P1008','P2028'].includes(code||'')||attempt===4)throw error;await new Promise(r=>setTimeout(r,50*(attempt+1)));}
   }
   throw new Error('Transaction retry exhausted');
+}
+const recipientRetryMs=1000;
+async function jobSheetId(tx:Prisma.TransactionClient,job:Job){
+  if(['SYNC','RECIPIENTS'].includes(job.type))return job.entityId;
+  if(['ASSIGN','WRITEBACK'].includes(job.type))return (await tx.lead.findUnique({where:{id:job.entityId},select:{sheetId:true}}))?.sheetId;
+  if(['SEND','NOTIFY'].includes(job.type))return (await tx.message.findUnique({where:{id:job.entityId},select:{lead:{select:{sheetId:true}}}}))?.lead.sheetId;
+}
+async function sheetHasActiveDelivery(tx:Prisma.TransactionClient,sheetId:string){
+  const leads=await tx.lead.findMany({where:{sheetId},select:{id:true}});
+  const messages=await tx.message.findMany({where:{lead:{sheetId}},select:{id:true}});
+  return !!await tx.message.findFirst({where:{lead:{sheetId},OR:[{status:'PROCESSING'},{notificationStatus:'PROCESSING'},{executiveNotificationStatus:'PROCESSING'}]},select:{id:true}})
+    ||!!await tx.job.findFirst({where:{status:'PROCESSING',OR:[{type:'SYNC',entityId:sheetId},{type:{in:['ASSIGN','WRITEBACK']},entityId:{in:leads.map(lead=>lead.id)}},{type:{in:['SEND','NOTIFY']},entityId:{in:messages.map(message=>message.id)}}]},select:{id:true}});
+}
+async function pendingRecipientChange(tx:Prisma.TransactionClient,sheetId:string){
+  return readRecipientChange((await tx.setting.findUnique({where:{key:recipientChangeKey(sheetId)}}))?.value);
 }
 export async function assertWhatsAppLoginAvailable(tx:Prisma.TransactionClient,senderId:string){
   if(await tx.job.findFirst({where:{entityId:senderId,type:'DISCONNECT',status:{in:['PENDING','PROCESSING']}},select:{id:true}}))
@@ -94,11 +110,21 @@ async function rememberSheetSent(tx:Prisma.TransactionClient,leadId:string,value
 export async function restartUnsentSheetLeads(tx:Prisma.TransactionClient,sheet:Sheet,rows:SourceRow[]){
   const byId=new Map(rows.map(row=>[row.stableId,row]));
   const leads=await tx.lead.findMany({where:{sheetId:sheet.id,sourceDeleted:false},include:{assignments:{select:{generation:true}}},orderBy:{sourceRow:'asc'}});
-  const unsent=leads.filter(lead=>!lead.redactedAt&&byId.has(lead.stableSourceId)&&!sheetSaysSent(byId.get(lead.stableSourceId)!.values.sentStatus)&&phoneSchema.safeParse(lead.mobile).success);
+  const candidates=leads.filter(lead=>!lead.redactedAt&&byId.has(lead.stableSourceId)&&!sheetSaysSent(byId.get(lead.stableSourceId)!.values.sentStatus)&&phoneSchema.safeParse(lead.mobile).success);
+  if(!candidates.length)return 0;
+  if(await sheetHasActiveDelivery(tx,sheet.id))throw new AppError(409,'Recipients are saved. The current lead is finishing before the remaining unsent rows are updated.','SHEET_BUSY');
+  // A blank source cell is not permission to resend an uncertain submission or
+  // replace feedback/delivery that has not yet reached the sheet.
+  const candidateIds=candidates.map(lead=>lead.id);
+  const protectedLeads=new Set((await tx.feedback.findMany({where:{leadId:{in:candidateIds},lead:{writebackStatus:{in:['PENDING','ERROR']}}},select:{leadId:true}})).map(feedback=>feedback.leadId));
+  const receipts=await tx.message.findMany({where:{leadId:{in:candidateIds},OR:[{uncertain:true},{notificationUncertain:true},{executiveNotificationUncertain:true},{status:{in:SUCCESSFUL_SEND_STATUSES},lead:{writebackStatus:{in:['PENDING','ERROR']}}}]},select:{leadId:true,uncertain:true,notificationUncertain:true,executiveNotificationUncertain:true,assignment:{select:{generation:true}}}});
+  for(const receipt of receipts){
+    const lead=candidates.find(lead=>lead.id===receipt.leadId)!;
+    if(receipt.uncertain||receipt.notificationUncertain||receipt.executiveNotificationUncertain||receipt.assignment.generation>=deliveryGeneration(lead.managedSnapshot))protectedLeads.add(receipt.leadId);
+  }
+  const unsent=candidates.filter(lead=>!protectedLeads.has(lead.id));
   const ids=unsent.map(lead=>lead.id);
   if(!ids.length)return 0;
-  if(temporaryLeadStorage(sheet)&&await tx.feedback.findFirst({where:{leadId:{in:ids},lead:{writebackStatus:{in:['PENDING','ERROR']}}},select:{id:true}}))throw new AppError(409,'Saved feedback is still waiting for this sheet. Finish its sheet update before restarting recipients.','SHEET_BUSY');
-  if(await tx.message.findFirst({where:{lead:{sheetId:sheet.id},OR:[{status:'PROCESSING'},{notificationStatus:'PROCESSING'}]},select:{id:true}})||await tx.job.findFirst({where:{status:'PROCESSING',OR:[{type:'SYNC',entityId:sheet.id},{type:{in:['ASSIGN','WRITEBACK']},entityId:{in:leads.map(lead=>lead.id)}}]},select:{id:true}}))throw new AppError(409,'This sheet is sending or updating a lead. Wait for it to finish, then save recipients again.','SHEET_BUSY');
   const messages=await tx.message.findMany({where:{leadId:{in:ids}},select:{id:true}});
   await tx.feedbackLink.updateMany({where:{sheetId:sheet.id,sourceHash:{in:unsent.map(lead=>hash(lead.stableSourceId))}},data:{revokedAt:new Date()}});
   await tx.job.updateMany({where:{status:{in:['PENDING','DEAD']},OR:[{type:{in:['ASSIGN','WRITEBACK']},entityId:{in:ids}},{type:{in:['SEND','NOTIFY']},entityId:{in:messages.map(message=>message.id)}}]},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
@@ -118,9 +144,11 @@ export async function restartUnsentSheetLeads(tx:Prisma.TransactionClient,sheet:
   }
   return unsent.length;
 }
-export async function synchronizeSheet(id:string, provider?:SheetProvider, options:{skipUnchanged?:boolean;refreshQueued?:boolean;queueAssignments?:boolean}={}) {
+export async function synchronizeSheet(id:string, provider?:SheetProvider, options:{skipUnchanged?:boolean;refreshQueued?:boolean;queueAssignments?:boolean;recipientChangeRevision?:string}={}) {
   const sheet=await db.sheet.findUnique({where:{id}});
   if(!sheet||sheet.syncStatus==='DELETING'){sourceChecks.delete(id);invalidateTemporarySource(id);return {imported:0,checked:0};}
+  const pending=readRecipientChange((await db.setting.findUnique({where:{key:recipientChangeKey(id)}}))?.value);
+  if(pending&&pending.revision!==options.recipientChangeRevision||options.recipientChangeRevision&&pending?.revision!==options.recipientChangeRevision)return {imported:0,checked:0};
   const temporary=temporaryLeadStorage(sheet);
   if(!options.skipUnchanged&&!((await db.sheet.updateMany({where:{id,syncStatus:{not:'DELETING'}},data:{syncStatus:'SYNCING',lastSyncError:null}})).count))return {imported:0,checked:0};
   try {
@@ -224,6 +252,10 @@ function templateBody(template:string, values:Record<string,string>) {
 }
 export async function assignLead(leadId:string, employeeId?:string, userId?:string, reassign=false) {
   return transaction(async tx=>{
+    const identity=await tx.lead.findUnique({where:{id:leadId},select:{sheetId:true}});
+    if(!identity)return {assigned:false,reason:'Sheet work cancelled'};
+    await lockSheetWork(tx,identity.sheetId);
+    if(await pendingRecipientChange(tx,identity.sheetId))return {assigned:false,reason:'Recipients are being updated'};
     const lead=await tx.lead.findUnique({where:{id:leadId},include:{sheet:{include:{rule:{include:{recipients:{orderBy:{position:'asc'},include:{employee:true}},sender:true}}}},assignments:{where:{active:true}}}});
     if(!lead)return {assigned:false,reason:'Sheet work cancelled'};
     const rule=lead.sheet.rule;
@@ -402,6 +434,7 @@ export async function dispatchMessage(id:string, providerOverride?:WhatsAppProvi
   if(!message||message.status!=='QUEUED')return;
   if(message.sender.organizationId!==message.lead.sheet.organizationId||message.assignment.employee.organizationId!==message.lead.sheet.organizationId)throw new AppError(403,'Message connections must belong to this organisation');
   const simple=message.lead.sheet.connectionType.startsWith('SIMPLE_');
+  if(simple&&readRecipientChange((await db.setting.findUnique({where:{key:recipientChangeKey(message.lead.sheetId)}}))?.value))return;
   if(simple&&await transaction(async tx=>{
     const lead=await tx.lead.findUnique({where:{id:message.leadId},select:{managedSnapshot:true}});
     if(!lead)return true;
@@ -418,6 +451,8 @@ export async function dispatchMessage(id:string, providerOverride?:WhatsAppProvi
     if(matches.length!==1)throw new AppError(409,'The original lead row is missing or duplicated. Sending is held for review.','SYNC_CONFLICT');
     if(sheetSaysSent(matches[0].values.sentStatus)){
       await transaction(async tx=>{
+        await lockSheetWork(tx,message.lead.sheetId);
+        if(await pendingRecipientChange(tx,message.lead.sheetId))return;
         const current=await tx.message.findUnique({where:{id},include:{assignment:true}});
         if(current?.status==='QUEUED'&&current.assignment.active)await rememberSheetSent(tx,message.leadId,matches[0].values);
       });
@@ -429,6 +464,8 @@ export async function dispatchMessage(id:string, providerOverride?:WhatsAppProvi
   const executiveNotificationPhone=message.lead.sheet.rule?.executiveNotificationPhone||null;
   const claimData={status:'PROCESSING',attemptCount:{increment:1},lastAttemptAt:new Date(),notificationPhone,executiveNotificationPhone,notificationName:notificationPhone||executiveNotificationPhone?message.assignment.employee.name:null,notificationStatus:notificationPhone||executiveNotificationPhone?'WAITING':null,executiveNotificationStatus:executiveNotificationPhone?'WAITING':null};
   const claimed=simple?await transaction(async tx=>{
+    await lockSheetWork(tx,message.lead.sheetId);
+    if(await pendingRecipientChange(tx,message.lead.sheetId))return {count:0};
     const lead=await tx.lead.findUnique({where:{id:message.leadId},select:{managedSnapshot:true}});
     if(!lead)return {count:0};
     if(sheetAlreadySent(lead.managedSnapshot)||await hasSubmittedLead(tx,message.leadId,lead.managedSnapshot)){await cancelQueuedLeadMessages(tx,message.leadId);return {count:0};}
@@ -466,31 +503,86 @@ export async function retryMessage(id:string,userId:string) {
   if(message.status!=='FAILED'||message.uncertain)throw new AppError(409,'Only confirmed failures are eligible for retry. Uncertain outcomes require provider reconciliation.');
   await transaction(async tx=>{await tx.message.update({where:{id},data:{status:'QUEUED',failureReason:null,failedAt:null}});await enqueue(tx,'SEND',id,`send:${id}:retry:${message.attemptCount}`);await tx.auditLog.create({data:{userId,action:'RETRY_NOTIFICATION',entityType:'message',entityId:id}});});
 }
-export async function processJob(id:string, candidate?:Job,beforeNotificationSend?:()=>Promise<void>) {
+async function applyClaimedRecipientChange(job:Job,token:string,provider?:SheetProvider){
+  const saved=readRecipientChange((await db.setting.findUnique({where:{key:recipientChangeKey(job.entityId)}}))?.value);
+  if(!saved||job.key!==recipientChangeJobKey(job.entityId,saved.revision))return;
+  const sheet=await db.sheet.findUnique({where:{id:job.entityId}});
+  if(!sheet||sheet.syncStatus==='DELETING')return;
+  const source=provider||sheetProvider(sheet);
+  const rows=await source.read(sheet);
+  if(!await db.job.findFirst({where:{id:job.id,status:'PROCESSING',lockToken:token},select:{id:true}}))return;
+  const current=readRecipientChange((await db.setting.findUnique({where:{key:recipientChangeKey(sheet.id)}}))?.value);
+  if(current?.revision!==saved.revision)return;
+  await synchronizeSheet(sheet.id,{read:async()=>rows,write:source.write.bind(source)},{refreshQueued:false,queueAssignments:false,recipientChangeRevision:saved.revision});
+  await transaction(async tx=>{
+    await lockSheetWork(tx,sheet.id);
+    const pending=await pendingRecipientChange(tx,sheet.id);
+    if(pending?.revision!==saved.revision||!await tx.job.findFirst({where:{id:job.id,status:'PROCESSING',lockToken:token},select:{id:true}}))return;
+    const account=await tx.sender.findFirst({where:{id:pending.senderId,organizationId:sheet.organizationId,provider:'WEB',status:'CONNECTED'}});
+    if(!account)throw new AppError(409,'Recipients are saved. Reconnect the selected WhatsApp account to apply them.','DISCONNECTED');
+    if(await sheetHasActiveDelivery(tx,sheet.id))throw new AppError(409,'Recipients are saved. The current lead is finishing before the remaining unsent rows are updated.','SHEET_BUSY');
+    const requeued=await restartUnsentSheetLeads(tx,sheet,rows);
+    const employees=[];
+    for(const {name,phone}of pending.recipients)employees.push(await tx.employee.upsert({where:{organizationId_phone:{organizationId:sheet.organizationId,phone}},create:{name,phone,organizationId:sheet.organizationId,projects:[],dailyLimit:1000,capacity:10000},update:{active:true,name}}));
+    const rule=await tx.distributionRule.findUniqueOrThrow({where:{sheetId:sheet.id}});
+    await tx.ruleRecipient.deleteMany({where:{ruleId:rule.id}});
+    await tx.distributionRule.update({where:{id:rule.id},data:{mode:'BATCH',senderId:account.id,enabled:pending.enabled,template:SIMPLE_TEMPLATE,...(pending.executiveNotificationPhone!==undefined?{executiveNotificationPhone:pending.executiveNotificationPhone||null}:{}),...(pending.notificationPhone!==undefined?{notificationPhone:pending.notificationPhone||null}:{}),cursor:0,recipients:{create:employees.map((employee,position)=>({employeeId:employee.id,position,weight:pending.recipients[position].leadCount}))}}});
+    await tx.setting.delete({where:{key:recipientChangeKey(sheet.id)}});
+    await tx.auditLog.create({data:{userId:pending.requestedBy,action:'APPLY_SAVED_RECIPIENTS',entityType:'sheet',entityId:sheet.id,metadata:{rechecked:rows.length,requeued}}});
+  });
+}
+export async function processPendingRecipientChange(sheetId:string,provider?:SheetProvider){
+  const pending=readRecipientChange((await db.setting.findUnique({where:{key:recipientChangeKey(sheetId)}}))?.value);
+  if(!pending)return false;
+  const job=await db.job.findUnique({where:{key:recipientChangeJobKey(sheetId,pending.revision)}});
+  if(!job||job.status!=='PENDING')return false;
+  await db.job.updateMany({where:{id:job.id,status:'PENDING'},data:{runAt:new Date(0)}});
+  return processJob(job.id,undefined,undefined,provider);
+}
+export async function processJob(id:string, candidate?:Job,beforeNotificationSend?:()=>Promise<void>,sourceProvider?:SheetProvider) {
   const token=opaqueToken();
   const job=candidate||await db.job.findUnique({where:{id}});
   if(!job)return false;
   const lock={status:'PROCESSING',lockedAt:new Date(),lockToken:token};
   let deliveryOnly=job.key.startsWith('writeback:delivery:');
-  const claimed=job.type==='WRITEBACK'?await transaction(async tx=>{
-    const ready=await tx.job.findFirst({where:{id,status:'PENDING',runAt:{lte:new Date()}}});
-    if(!ready||await tx.job.findFirst({where:{type:'WRITEBACK',entityId:job.entityId,status:'PROCESSING'}}))return {count:0};
-    const pending=await tx.job.findMany({where:{type:'WRITEBACK',entityId:job.entityId,status:'PENDING'},select:{key:true}});
-    deliveryOnly=pending.every(item=>item.key.startsWith('writeback:delivery:'));
-    // Coalesce duplicate output jobs under one claim. A feedback request and
-    // the worker must not write two snapshots of this lead at the same time.
-    return tx.job.updateMany({where:{type:'WRITEBACK',entityId:job.entityId,status:'PENDING'},data:lock});
-  }):await db.job.updateMany({where:{id,status:'PENDING',runAt:{lte:new Date()}},data:lock});
+  let claimed:{count:number};
+  try{
+    claimed=['SYNC','RECIPIENTS','ASSIGN','WRITEBACK','SEND','NOTIFY'].includes(job.type)?await transaction(async tx=>{
+      if(!await tx.job.findFirst({where:{id,status:'PENDING',runAt:{lte:new Date()}},select:{id:true}}))return {count:0};
+      const sheetId=await jobSheetId(tx,job);
+      if(sheetId){
+        await lockSheetWork(tx,sheetId);
+        const pending=await pendingRecipientChange(tx,sheetId);
+        const applying=!!await tx.job.findFirst({where:{type:'RECIPIENTS',entityId:sheetId,status:'PROCESSING',id:{not:id}},select:{id:true}});
+        if(job.type==='RECIPIENTS'&&(!pending||job.key!==recipientChangeJobKey(sheetId,pending.revision))){
+          await tx.job.updateMany({where:{id,status:'PENDING'},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});return {count:0};
+        }
+        if(pending&&(['ASSIGN','SEND','SYNC'].includes(job.type)||['WRITEBACK','NOTIFY'].includes(job.type)&&applying)||job.type==='RECIPIENTS'&&(applying||await sheetHasActiveDelivery(tx,sheetId))){
+          await tx.job.updateMany({where:{id,status:'PENDING'},data:{runAt:new Date(Date.now()+recipientRetryMs)}});return {count:0};
+        }
+      }
+      if(job.type==='WRITEBACK'){
+        if(await tx.job.findFirst({where:{type:'WRITEBACK',entityId:job.entityId,status:'PROCESSING'},select:{id:true}}))return {count:0};
+        const pending=await tx.job.findMany({where:{type:'WRITEBACK',entityId:job.entityId,status:'PENDING'},select:{key:true}});
+        deliveryOnly=pending.every(item=>item.key.startsWith('writeback:delivery:'));
+        return tx.job.updateMany({where:{type:'WRITEBACK',entityId:job.entityId,status:'PENDING'},data:lock});
+      }
+      return tx.job.updateMany({where:{id,status:'PENDING'},data:lock});
+    }):await db.job.updateMany({where:{id,status:'PENDING',runAt:{lte:new Date()}},data:lock});
+  }catch(error){if(error instanceof AppError&&error.code==='WORK_CANCELLED')return false;throw error;}
   if(!claimed.count)return false;
   const ownership=job.type==='WRITEBACK'?{type:'WRITEBACK',entityId:job.entityId,lockToken:token}:{id,lockToken:token};
+  const heartbeat=job.type==='RECIPIENTS'?setInterval(()=>{void db.job.updateMany({where:{...ownership,status:'PROCESSING'},data:{lockedAt:new Date()}}).catch(()=>{});},10000):undefined;
+  heartbeat?.unref();
   try {
-    if(job.type==='SYNC')await synchronizeSheet(job.entityId,undefined,{skipUnchanged:true,refreshQueued:false});
+    if(job.type==='RECIPIENTS')await applyClaimedRecipientChange(job,token,sourceProvider);
+    else if(job.type==='SYNC')await synchronizeSheet(job.entityId,sourceProvider,{skipUnchanged:true,refreshQueued:false});
     else if(job.type==='ASSIGN'){
       const result=await assignLead(job.entityId);
       if(!result.assigned && result.reason==='No employee has available capacity')throw new AppError(409,result.reason,'CAPACITY');
     }
-    else if(job.type==='WRITEBACK')await writebackLead(job.entityId,undefined,{deliveryOnly});
-    else if(job.type==='SEND')await dispatchMessage(job.entityId);
+    else if(job.type==='WRITEBACK')await writebackLead(job.entityId,sourceProvider,{deliveryOnly});
+    else if(job.type==='SEND')await dispatchMessage(job.entityId,undefined,sourceProvider);
     else if(job.type==='NOTIFY')await dispatchLeadSentNotification(job.entityId,undefined,beforeNotificationSend);
     else if(job.type==='TEST_FLOW')await dispatchTestLeadFlow(job.entityId,job.organizationId,undefined,async()=>{
       await db.job.updateMany({where:ownership,data:{lockedAt:new Date()}});
@@ -529,6 +621,21 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
       if(sheet&&temporaryLeadStorage(sheet))await db.job.deleteMany({where:ownership});
     }
   }catch(error){
+    if(job.type==='RECIPIENTS'&&!(error instanceof AppError&&error.code==='WORK_CANCELLED')){
+      await transaction(async tx=>{
+        const sheet=await tx.sheet.findUnique({where:{id:job.entityId},select:{id:true}});
+        if(!sheet)return;
+        await lockSheetWork(tx,sheet.id);
+        if(!await tx.job.findFirst({where:{...ownership,status:'PROCESSING'},select:{id:true}}))return;
+        const pending=await pendingRecipientChange(tx,sheet.id);
+        if(pending&&job.key===recipientChangeJobKey(sheet.id,pending.revision)){
+          const message=error instanceof AppError?error.message:'Recipients are saved. The background update will retry; check the sheet connection.';
+          await tx.setting.update({where:{key:recipientChangeKey(sheet.id)},data:{value:{...pending,error:message}}});
+          await tx.job.updateMany({where:ownership,data:{status:'PENDING',lockedAt:null,lockToken:null,error:message,runAt:new Date(Date.now()+(error instanceof AppError&&error.code==='SHEET_BUSY'?recipientRetryMs:5000))}});
+        }else await tx.job.updateMany({where:ownership,data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
+      });
+      return true;
+    }
     if(error instanceof AppError&&error.code==='WORK_CANCELLED'){
       await db.job.updateMany({where:ownership,data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
       if(job.type==='SYNC'){sourceChecks.delete(job.entityId);invalidateTemporarySource(job.entityId);}
@@ -541,7 +648,7 @@ export async function processJob(id:string, candidate?:Job,beforeNotificationSen
     const paused=error instanceof AppError && (['DISCONNECTED','CONTACTS_SYNC_PENDING','CAPACITY','PAUSED','FEEDBACK_OFFLINE','GOOGLE_AUTH_REQUIRED','APPS_SCRIPT_AUTH','APPS_SCRIPT_UPGRADE','APPS_SCRIPT_PROTECTED','APPS_SCRIPT_LAYOUT'].includes(error.code)||(job.type==='WRITEBACK'&&error.code==='SHEET_READ_ONLY'));
     const attempts=job.attempts+(paused?0:1);
     await db.job.updateMany({where:ownership,data:{status:attempts>=8?'DEAD':'PENDING',attempts,lockedAt:null,lockToken:null,error:error instanceof AppError?error.message:'Background operation failed; check integration configuration.',runAt:new Date(Date.now()+(paused?60000:Math.min(3600000,5000*2**attempts)))}});
-  }
+  }finally{if(heartbeat)clearInterval(heartbeat);}
   return true;
 }
 // Start a saved change after the response or on explicit retry. The durable job

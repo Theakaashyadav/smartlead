@@ -2,7 +2,7 @@ import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {db} from '@/lib/db';
 import {simpleAction} from '@/lib/simple';
 import {singleSimpleSender} from '@/lib/simple-accounts';
-import {assignLead,dispatchMessage} from '@/lib/engine';
+import {assignLead,dispatchMessage,processPendingRecipientChange} from '@/lib/engine';
 import {dispatchTestLeadFlow} from '@/lib/test-lead-flow';
 import {DemoWhatsAppProvider,type WhatsAppProvider} from '@/lib/whatsapp';
 import {SIMPLE_TEMPLATE} from '@/lib/simple-shared';
@@ -28,7 +28,11 @@ async function fixture(){
   const rows:SourceRow[]=[{stableId:'one',row:2,values:{customerName:'Customer One',mobile:'+919800000001'}},{stableId:'two',row:3,values:{customerName:'Customer Two',mobile:'+919800000002'}}];
   const provider:SheetProvider={read:vi.fn(async()=>rows),write:vi.fn(async()=>{})};
   const recipients=[{name:'Sales recipient',phone:'+919876543219',leadCount:1}];
-  const save=(sheetId:string,senderId?:string)=>simpleAction(['sheets',sheetId,'recipients'],'PUT',new Request('http://localhost',{method:'PUT',body:JSON.stringify({senderId,recipients})}),user,provider);
+  const save=async(sheetId:string,senderId?:string)=>{
+    const saved=await simpleAction(['sheets',sheetId,'recipients'],'PUT',new Request('http://localhost',{method:'PUT',body:JSON.stringify({senderId,recipients})}),user,provider);
+    await processPendingRecipientChange(sheetId,provider);
+    return saved;
+  };
   return {user,first,second,foreign,call,sheet,rows,provider,recipients,save};
 }
 

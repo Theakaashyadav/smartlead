@@ -4,10 +4,10 @@ import { z } from 'zod';
 import { db } from './db';
 import { isDemo } from './config';
 import { AppError, audit, encrypt, opaqueToken, safeUser } from './security';
-import { assertWhatsAppLoginAvailable, enqueue, lockWhatsAppContactCommands, refreshSimpleQueuedMessages, requestWhatsAppDisconnect, restartUnsentSheetLeads, synchronizeSheet, transaction, updateLeadSheetNow } from './engine';
-import { inspectSpreadsheet, sheetProvider, verifyGoogleSheetEditor, type SheetProvider, type SourceRow } from './google';
+import { assertWhatsAppLoginAvailable, enqueue, lockWhatsAppContactCommands, refreshSimpleQueuedMessages, requestWhatsAppDisconnect, transaction, updateLeadSheetNow } from './engine';
+import { inspectSpreadsheet, verifyGoogleSheetEditor, type SheetProvider } from './google';
 import { attachAuthorizedSheet, googleOAuthConfiguration, startGoogleAuthorization } from './google-oauth';
-import { requiredWhatsappDestinationSchema, projectNameSchema, whatsappDestinationSchema } from './validation';
+import { projectNameSchema, whatsappDestinationSchema } from './validation';
 import { SIMPLE_OUTPUT_COLUMNS, SIMPLE_TEMPLATE, spreadsheetIdentity } from './simple-shared';
 import type { Sender, User } from '@/generated/mongo';
 import { backgroundWhatsApp, nativeWhatsAppLogin } from './whatsapp-native';
@@ -20,6 +20,8 @@ import { checkAppsScriptSetup, connectAppsScriptSheet, startAppsScriptSetup } fr
 import { createTestLeadFlow, getTestLeadFlow } from './test-lead-flow';
 import { wakeWhatsAppWorker } from './whatsapp-worker-wake';
 import { selectedSimpleSender, singleSimpleSender } from './simple-accounts';
+import { lockSheetWork } from './sheet-work';
+import { readRecipientChange, recipientChangeJobKey, recipientChangeKey, recipientSelectionSchema, type PendingRecipientChange } from './recipient-change';
 
 export const simpleSender=singleSimpleSender;
 type AccountState=Pick<Sender,'id'|'name'|'phone'|'status'|'qrCode'|'lastError'>;
@@ -39,7 +41,6 @@ async function currentWhatsAppState(organizationId:string,accountId?:string){
 }
 const accountCommandSchema=z.object({accountId:z.string().trim().min(1).max(200).optional()});
 const sheetWhere={connectionType:{startsWith:'SIMPLE_'}};
-const recipientSchema=z.object({name:z.string().trim().min(1).max(100),phone:requiredWhatsappDestinationSchema,leadCount:z.number().int().min(1).max(1000).default(1)});
 async function sheetById(id:string,organizationId:string) {
   const sheet=await db.sheet.findFirst({where:{id,organizationId,...sheetWhere},include:{rule:true}});
   if(!sheet)throw new AppError(404,'Sheet not found');return sheet;
@@ -64,6 +65,8 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   if(path.length===2&&path[0]==='test-flow'&&method==='GET')return getTestLeadFlow(organizationId,path[1]);
   if(route==='state'&&method==='GET'){
     const [accounts,sheets,worker,organization]=await Promise.all([db.sender.findMany({where:{organizationId,provider:'WEB'},orderBy:{createdAt:'asc'}}),db.sheet.findMany({where:{...sheetWhere,organizationId},orderBy:{createdAt:'asc'},include:{rule:{include:{recipients:{orderBy:{position:'asc'},include:{employee:{select:{name:true,phone:true}}}}}},_count:{select:{leads:true}}}}),db.setting.findUnique({where:{key:'simple:worker'}}),db.organization.findUniqueOrThrow({where:{id:organizationId},select:{id:true,name:true}})]);
+    const recipientChanges=await db.setting.findMany({where:{key:{in:sheets.map(sheet=>recipientChangeKey(sheet.id))}},select:{key:true,value:true}});
+    const pendingChanges=new Map(recipientChanges.map(setting=>[setting.key,readRecipientChange(setting.value)]));
     const summaries=await Promise.all(sheets.map(async s=>{
       const [counts,failure,writebacks,writebackError,notificationFailure]=await Promise.all([
         db.message.groupBy({by:['status'],where:{lead:{sheetId:s.id}},_count:true}),
@@ -76,8 +79,10 @@ export async function simpleAction(path:string[],method:string,request:Request,u
       const pending=writebacks.find(c=>c.writebackStatus==='PENDING')?._count||0;
       const failed=writebacks.find(c=>c.writebackStatus==='ERROR')?._count||0;
       const sourceSummary=temporaryLeadStorage(s)?s.sourceSummary as {total?:number;sent?:number}|null:null;
-      const sender=accounts.find(account=>account.id===s.rule?.senderId);
-      return {id:s.id,name:s.name,project:s.project,sendFeedbackLink:s.sendFeedbackLink!==false,senderId:s.rule?.senderId||null,sender:sender?publicAccount(sender):null,worksheetName:s.worksheetName,googleAuthorized:!['SIMPLE_PUBLIC','SIMPLE_APPS_SCRIPT'].includes(s.connectionType)&&!!s.credentialId,appsScriptConnected:s.connectionType==='SIMPLE_APPS_SCRIPT'&&!!s.credentialId,lastSyncAt:s.lastSyncAt,lastSyncError:s.lastSyncError,pollInterval:sheetPollSeconds(s),leadCount:sourceSummary?.total??s._count.leads,enabled:s.rule?.enabled||false,executiveNotificationPhone:s.rule?.executiveNotificationPhone||null,notificationPhone:s.rule?.notificationPhone||null,recipients:s.rule?.recipients.map(r=>({...r.employee,leadCount:s.rule?.mode==='BATCH'?Math.max(1,r.weight):1}))||[],delivery:{submitted:sourceSummary?.sent??total(['SUBMITTED','SENT','DELIVERED','READ']),queued:total(['QUEUED','PROCESSING']),failed:total(['FAILED']),error:failure?.failureReason||null},sentNotificationError:notificationFailure?.notificationFailureReason||null,writeback:{pending,failed,error:failed?writebackError?.details||'Sheet updates are waiting to retry.':null}};
+      const change=pendingChanges.get(recipientChangeKey(s.id));
+      const senderId=change?.senderId||s.rule?.senderId||null;
+      const sender=accounts.find(account=>account.id===senderId);
+      return {id:s.id,name:s.name,project:s.project,sendFeedbackLink:s.sendFeedbackLink!==false,senderId,sender:sender?publicAccount(sender):null,worksheetName:s.worksheetName,googleAuthorized:!['SIMPLE_PUBLIC','SIMPLE_APPS_SCRIPT'].includes(s.connectionType)&&!!s.credentialId,appsScriptConnected:s.connectionType==='SIMPLE_APPS_SCRIPT'&&!!s.credentialId,lastSyncAt:s.lastSyncAt,lastSyncError:s.lastSyncError,pollInterval:sheetPollSeconds(s),leadCount:sourceSummary?.total??s._count.leads,enabled:s.rule?.enabled||false,recipientChangePending:!!change,recipientChangeEnabled:change?.enabled,recipientChangeError:change?.error||null,executiveNotificationPhone:change?.executiveNotificationPhone!==undefined?change.executiveNotificationPhone:s.rule?.executiveNotificationPhone||null,notificationPhone:change?.notificationPhone!==undefined?change.notificationPhone:s.rule?.notificationPhone||null,recipients:change?.recipients||s.rule?.recipients.map(r=>({...r.employee,leadCount:s.rule?.mode==='BATCH'?Math.max(1,r.weight):1}))||[],delivery:{submitted:sourceSummary?.sent??total(['SUBMITTED','SENT','DELIVERED','READ']),queued:total(['QUEUED','PROCESSING']),failed:total(['FAILED']),error:failure?.failureReason||null},sentNotificationError:notificationFailure?.notificationFailureReason||null,writeback:{pending,failed,error:failed?writebackError?.details||'Sheet updates are waiting to retry.':null}};
     }));
     let feedbackError:string|null=null;if(sheets.some(sheet=>sheet.sendFeedbackLink!==false))try{await feedbackBaseURL(db,true);}catch(error){if(error instanceof AppError)feedbackError=error.message;else throw error;}
     return {user:safeUser(user),organization,feedbackError,publicSheetWritebackAvailable:true,sheetOutputColumns:Object.values(SIMPLE_OUTPUT_COLUMNS),...whatsappState(accounts,worker?.value),sheets:summaries};
@@ -184,7 +189,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
       const leads=await tx.lead.findMany({where:{sheetId:sheet.id},select:{id:true}});
       const leadIds=leads.map(lead=>lead.id);
       const messages=await tx.message.findMany({where:{leadId:{in:leadIds}},select:{id:true}});
-      const jobs={organizationId,OR:[{type:'SYNC',entityId:sheet.id},{type:{in:['ASSIGN','WRITEBACK']},entityId:{in:leadIds}},{type:{in:['SEND','NOTIFY']},entityId:{in:messages.map(m=>m.id)}}]};
+      const jobs={organizationId,OR:[{type:{in:['SYNC','RECIPIENTS']},entityId:sheet.id},{type:{in:['ASSIGN','WRITEBACK']},entityId:{in:leadIds}},{type:{in:['SEND','NOTIFY']},entityId:{in:messages.map(m=>m.id)}}]};
       // Remove queued and claimed work together with dependent records, keeping shared
       // recipients, WhatsApp accounts, and the source Google Sheet intact.
       await tx.job.deleteMany({where:jobs});
@@ -199,7 +204,7 @@ export async function simpleAction(path:string[],method:string,request:Request,u
       await tx.distributionRule.deleteMany({where:{sheetId:sheet.id}});
       await tx.sheetAccess.deleteMany({where:{sheetId:sheet.id}});
       await tx.syncLog.deleteMany({where:{sheetId:sheet.id}});
-      await tx.setting.deleteMany({where:{key:{in:[`statuses:${sheet.id}`,`demo-source:${sheet.id}`]}}});
+      await tx.setting.deleteMany({where:{key:{in:[`statuses:${sheet.id}`,`demo-source:${sheet.id}`,recipientChangeKey(sheet.id)]}}});
       await tx.rateLimit.deleteMany({where:{key:`sync:${sheet.id}`}});
       await tx.sheet.delete({where:{id:sheet.id}});
       invalidateTemporarySource(sheet.id);
@@ -237,52 +242,78 @@ export async function simpleAction(path:string[],method:string,request:Request,u
   }
   if(path[0]==='sheets'&&path[1]&&path[2]==='recipients'&&method==='PUT'){
     const sheet=await sheetById(path[1],organizationId);
-    const {recipients,executiveNotificationPhone,notificationPhone,senderId}=z.object({recipients:z.array(recipientSchema).min(1,'Select at least one contact or group.').max(100),executiveNotificationPhone:whatsappDestinationSchema,notificationPhone:whatsappDestinationSchema,senderId:z.string().trim().min(1).max(200).optional()}).parse(await input());
+    const {recipients,executiveNotificationPhone,notificationPhone,senderId}=z.object({recipients:z.array(recipientSelectionSchema).min(1,'Select at least one contact or group.').max(100),executiveNotificationPhone:whatsappDestinationSchema,notificationPhone:whatsappDestinationSchema,senderId:z.string().trim().min(1).max(200).optional()}).parse(await input());
     if(new Set(recipients.map(r=>r.phone)).size!==recipients.length)throw new AppError(400,'Select each contact or group only once.');
-    const effectiveExecutiveNotificationPhone=executiveNotificationPhone===undefined?sheet.rule?.executiveNotificationPhone:executiveNotificationPhone;
-    const effectiveNotificationPhone=notificationPhone===undefined?sheet.rule?.notificationPhone:notificationPhone;
-    if(effectiveExecutiveNotificationPhone&&recipients.some(recipient=>recipient.phone===effectiveExecutiveNotificationPhone))throw new AppError(400,'Choose the executive notification contact or group separately from the lead recipients.');
-    if(effectiveNotificationPhone&&recipients.some(recipient=>recipient.phone===effectiveNotificationPhone))throw new AppError(400,'Choose your notification contact or group separately from the lead recipients.');
-    // Keep a sheet on its saved account, including while it is disconnected.
-    // Non-WEB rules belong to the older/demo flow and can adopt the only WEB
-    // account when first configured through this simplified interface.
-    const saved=sheet.rule?.senderId?await db.sender.findUnique({where:{id:sheet.rule.senderId}}):null;
-    if(!senderId&&saved&&saved.organizationId!==organizationId)throw new AppError(404,'WhatsApp account not found.');
-    const account=await selectedSimpleSender(organizationId,senderId||(saved?.provider==='WEB'?saved.id:undefined));if(account?.status!=='CONNECTED')throw new AppError(409,'Connect the selected WhatsApp account before starting.');
-    const source=sourceProvider||sheetProvider(sheet);
-    let rows:SourceRow[]=[];
-    await synchronizeSheet(sheet.id,{read:async current=>{rows=await source.read(current);return rows;},write:source.write.bind(source)},{refreshQueued:false,queueAssignments:false});
-    const requeued=await transaction(async tx=>{
-      const liveAccount=await tx.sender.findFirst({where:{id:account.id,organizationId,provider:'WEB',status:'CONNECTED'}});
-      if(!liveAccount)throw new AppError(409,'The selected WhatsApp account disconnected. Reconnect it before starting.');
-      const requeued=await restartUnsentSheetLeads(tx,sheet,rows);
-      const employees=[];
-      for(const {name,phone} of recipients)employees.push(await tx.employee.upsert({where:{organizationId_phone:{organizationId,phone}},create:{name,phone,organizationId,projects:[],dailyLimit:1000,capacity:10000},update:{active:true,name}}));
-      await tx.ruleRecipient.deleteMany({where:{ruleId:sheet.rule!.id}});
-      await tx.distributionRule.update({where:{id:sheet.rule!.id},data:{mode:'BATCH',senderId:account.id,enabled:true,template:SIMPLE_TEMPLATE,...(executiveNotificationPhone!==undefined?{executiveNotificationPhone:executiveNotificationPhone||null}:{}),...(notificationPhone!==undefined?{notificationPhone:notificationPhone||null}:{}),cursor:0,recipients:{create:employees.map((e,position)=>({employeeId:e.id,position,weight:recipients[position].leadCount}))}}});
-      return requeued;
+    await transaction(async tx=>{
+      await lockSheetWork(tx,sheet.id);
+      const liveSheet=await tx.sheet.findFirst({where:{id:sheet.id,organizationId,...sheetWhere},include:{rule:true}});
+      if(!liveSheet)throw new AppError(404,'Sheet not found');
+      if(!liveSheet.rule)throw new AppError(400,'Configure distribution settings first');
+      const key=recipientChangeKey(sheet.id);
+      const previous=readRecipientChange((await tx.setting.findUnique({where:{key}}))?.value);
+      const previousExecutive=previous?.executiveNotificationPhone!==undefined?previous.executiveNotificationPhone:liveSheet.rule.executiveNotificationPhone;
+      const previousNotification=previous?.notificationPhone!==undefined?previous.notificationPhone:liveSheet.rule.notificationPhone;
+      const effectiveExecutive=executiveNotificationPhone===undefined?previousExecutive:executiveNotificationPhone;
+      const effectiveNotification=notificationPhone===undefined?previousNotification:notificationPhone;
+      if(effectiveExecutive&&recipients.some(recipient=>recipient.phone===effectiveExecutive))throw new AppError(400,'Choose the executive notification contact or group separately from the lead recipients.');
+      if(effectiveNotification&&recipients.some(recipient=>recipient.phone===effectiveNotification))throw new AppError(400,'Choose your notification contact or group separately from the lead recipients.');
+      // Resolve against the latest saved selection under the same parent lock.
+      // The active rule stays intact while its current lead finishes.
+      const saved=liveSheet.rule.senderId?await tx.sender.findUnique({where:{id:liveSheet.rule.senderId}}):null;
+      if(!senderId&&!previous&&saved&&saved.organizationId!==organizationId)throw new AppError(404,'WhatsApp account not found.');
+      const selectedId=senderId||previous?.senderId||(saved?.provider==='WEB'?saved.id:undefined);
+      let account;
+      if(selectedId){
+        account=await tx.sender.findFirst({where:{id:selectedId,organizationId,provider:'WEB'}});
+        if(!account)throw new AppError(404,'WhatsApp account not found.');
+      }else{
+        const accounts=await tx.sender.findMany({where:{organizationId,provider:'WEB'},orderBy:{createdAt:'asc'},take:2});
+        if(accounts.length>1)throw new AppError(409,'Choose a WhatsApp account first.','WHATSAPP_ACCOUNT_REQUIRED');
+        account=accounts[0];
+      }
+      if(account?.status!=='CONNECTED')throw new AppError(409,'Connect the selected WhatsApp account before starting.');
+      const change:PendingRecipientChange={revision:opaqueToken(),requestedBy:user.id,senderId:account.id,recipients,executiveNotificationPhone:effectiveExecutive||null,notificationPhone:effectiveNotification||null,enabled:true,requestedAt:new Date().toISOString(),error:null};
+      await tx.setting.upsert({where:{key},create:{key,value:change},update:{value:change}});
+      await tx.job.updateMany({where:{type:'RECIPIENTS',entityId:sheet.id,status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
+      await tx.job.create({data:{organizationId,type:'RECIPIENTS',entityId:sheet.id,key:recipientChangeJobKey(sheet.id,change.revision)}});
+      await tx.auditLog.create({data:{userId:user.id,action:'SAVE_SHEET_RECIPIENTS',entityType:'sheet',entityId:sheet.id}});
     });
-    await audit(user.id,'START_AUTOMATIC_SENDING','sheet',sheet.id);return {started:true,rechecked:rows.length,requeued};
+    return {saved:true,started:true,pending:true};
   }
   if(path[0]==='sheets'&&path[1]&&path[2]==='pause'&&method==='PUT'){
     const sheet=await sheetById(path[1],organizationId);const {enabled}=z.object({enabled:z.boolean()}).parse(await input());
-    const rule=await db.distributionRule.findUniqueOrThrow({where:{sheetId:sheet.id},include:{recipients:true}});
-    if(enabled&&!rule.recipients.length)throw new AppError(400,'Choose recipients first.');
-    if(enabled){
-      if(!rule.senderId)throw new AppError(400,'Choose a WhatsApp account first.');
-      const account=await db.sender.findFirst({where:{id:rule.senderId,organizationId,provider:{in:isDemo()?['WEB','DEMO']:['WEB']}}});
-      if(!account)throw new AppError(404,'WhatsApp account not found.');
-      if(account?.status!=='CONNECTED')throw new AppError(409,'Reconnect this sheet\'s WhatsApp account before resuming.');
-    }
-    await db.distributionRule.update({where:{id:rule.id},data:{enabled}});
-    if(enabled){
-      const leads=await db.lead.findMany({where:{sheetId:sheet.id,sourceDeleted:false,assignments:{none:{active:true}}},select:{id:true},orderBy:{sourceRow:'asc'}});
-      for(const lead of leads)await enqueue(db,'ASSIGN',lead.id,`simple:resume:${lead.id}:${opaqueToken()}`);
-      await enqueue(db,'SYNC',sheet.id,`simple:resume-sync:${sheet.id}:${opaqueToken()}`);
-      const queued=await db.message.findMany({where:{lead:{sheetId:sheet.id},status:'QUEUED'},select:{id:true}});
-      await db.job.updateMany({where:{type:'SEND',status:'PENDING',entityId:{in:queued.map(m=>m.id)}},data:{runAt:new Date()}});
-    }
-    return {enabled};
+    return transaction(async tx=>{
+      await lockSheetWork(tx,sheet.id);
+      const liveSheet=await tx.sheet.findFirst({where:{id:sheet.id,organizationId,...sheetWhere},include:{rule:{include:{recipients:true}}}});
+      if(!liveSheet)throw new AppError(404,'Sheet not found');
+      const rule=liveSheet.rule;if(!rule)throw new AppError(400,'Configure distribution settings first');
+      const key=recipientChangeKey(sheet.id);
+      const pending=readRecipientChange((await tx.setting.findUnique({where:{key}}))?.value);
+      if(enabled&&!(pending?.recipients.length||rule.recipients.length))throw new AppError(400,'Choose recipients first.');
+      if(enabled){
+        const senderId=pending?.senderId||rule.senderId;
+        if(!senderId)throw new AppError(400,'Choose a WhatsApp account first.');
+        const account=await tx.sender.findFirst({where:{id:senderId,organizationId,provider:{in:isDemo()?['WEB','DEMO']:['WEB']}}});
+        if(!account)throw new AppError(404,'WhatsApp account not found.');
+        if(account.status!=='CONNECTED')throw new AppError(409,'Reconnect this sheet\'s WhatsApp account before resuming.');
+      }
+      await tx.distributionRule.update({where:{id:rule.id},data:{enabled}});
+      if(pending){
+        const change:PendingRecipientChange={...pending,enabled,revision:opaqueToken(),requestedBy:user.id,requestedAt:new Date().toISOString(),error:null};
+        await tx.setting.update({where:{key},data:{value:change}});
+        await tx.job.updateMany({where:{type:'RECIPIENTS',entityId:sheet.id,status:{in:['PENDING','DEAD']}},data:{status:'COMPLETED',lockedAt:null,lockToken:null,error:null}});
+        await tx.job.create({data:{organizationId,type:'RECIPIENTS',entityId:sheet.id,key:recipientChangeJobKey(sheet.id,change.revision)}});
+        return {enabled,pending:true};
+      }
+      if(enabled){
+        const leads=await tx.lead.findMany({where:{sheetId:sheet.id,sourceDeleted:false,assignments:{none:{active:true}}},select:{id:true},orderBy:{sourceRow:'asc'}});
+        for(const lead of leads)await enqueue(tx,'ASSIGN',lead.id,`simple:resume:${lead.id}:${opaqueToken()}`);
+        await enqueue(tx,'SYNC',sheet.id,`simple:resume-sync:${sheet.id}:${opaqueToken()}`);
+        const queued=await tx.message.findMany({where:{lead:{sheetId:sheet.id},status:'QUEUED'},select:{id:true}});
+        await tx.job.updateMany({where:{type:'SEND',status:'PENDING',entityId:{in:queued.map(m=>m.id)}},data:{runAt:new Date()}});
+      }
+      return {enabled};
+    });
   }
   throw new AppError(404,'Page not found');
 }

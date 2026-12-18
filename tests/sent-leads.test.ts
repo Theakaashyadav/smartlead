@@ -1,6 +1,6 @@
 import {afterAll,afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {db} from '@/lib/db';
-import {assignLead,dispatchMessage,drainJobs,saveFeedback,synchronizeSheet,writebackLead} from '@/lib/engine';
+import {assignLead,dispatchMessage,drainJobs,processPendingRecipientChange,saveFeedback,synchronizeSheet,writebackLead} from '@/lib/engine';
 import {AppError} from '@/lib/security';
 import {clearTestModels} from './database-fixture';
 import type {SheetProvider,SourceRow} from '@/lib/google';
@@ -30,7 +30,11 @@ async function fixture(sentStatus=''){
 async function recipientSaver(f:Awaited<ReturnType<typeof fixture>>){
  await db.sender.update({where:{id:f.sender.id},data:{provider:'WEB'}});
  const admin=await db.user.create({data:{organizationId:'legacy',name:'Administrator',passwordHash:'unused',role:'SUPER_ADMIN'}});
- return (recipients=[{name:'Updated recipient',phone:'+919800000004'}],notificationPhone?:string)=>simpleAction(['sheets',f.sheet.id,'recipients'],'PUT',new Request('http://localhost/api/simple',{method:'PUT',body:JSON.stringify({recipients,notificationPhone})}),admin,f.source);
+ return async(recipients=[{name:'Updated recipient',phone:'+919800000004'}],notificationPhone?:string)=>{
+  const saved=await simpleAction(['sheets',f.sheet.id,'recipients'],'PUT',new Request('http://localhost/api/simple',{method:'PUT',body:JSON.stringify({recipients,notificationPhone})}),admin,f.source);
+  await processPendingRecipientChange(f.sheet.id,f.source);
+  return saved;
+ };
 }
 const assignQueued=()=>drainJobs(30,0,undefined,()=>true,['ASSIGN']);
 
@@ -38,7 +42,7 @@ describe('restart from current sheet status when saving recipients',()=>{
  it.each(['','Not Sent','Pending'])('reopens an imported Sent row changed to %j and skips rows still marked Sent',async status=>{
   const f=await fixture('Sent');const save=await recipientSaver(f);
   f.rows[0].values.sentStatus=status;f.rows[1].values.sentStatus='Sent';
-  expect(await save()).toMatchObject({started:true,rechecked:2,requeued:1});
+  expect(await save()).toMatchObject({saved:true,started:true,pending:true});
   await assignQueued();
   const messages=await db.message.findMany({where:{status:'QUEUED'},include:{lead:true}});
   expect(messages).toHaveLength(1);expect(messages[0]).toMatchObject({recipient:'+919800000004',lead:{stableSourceId:'source-a'}});
@@ -86,12 +90,13 @@ describe('restart from current sheet status when saving recipients',()=>{
   const ids=messages.map(message=>message.leadId);
   expect(jobs.filter(job=>ids.includes(job.entityId)).slice(-2).map(job=>job.entityId)).toEqual(ids);
  });
- it('preserves recipients and queued sends when the sheet cannot be read',async()=>{
+ it('keeps the new selection saved and preserves active recipients and queued sends when the sheet cannot be read',async()=>{
   const f=await fixture();const message=await f.assign();const save=await recipientSaver(f);
   vi.mocked(f.source.read).mockRejectedValue(new AppError(502,'Google temporarily unavailable'));
-  await expect(save()).rejects.toThrow('Google temporarily unavailable');
+  await expect(save()).resolves.toMatchObject({saved:true,pending:true});
   expect(await db.message.findUniqueOrThrow({where:{id:message.id}})).toMatchObject({status:'QUEUED'});
   expect(await db.ruleRecipient.findFirstOrThrow({where:{rule:{sheetId:f.sheet.id}}})).toMatchObject({employeeId:f.employee.id});
+  expect(await db.setting.findUniqueOrThrow({where:{key:`simple:recipient-change:${f.sheet.id}`}})).toMatchObject({value:expect.objectContaining({recipients:[expect.objectContaining({phone:'+919800000004'})]})});
  });
  it('ignores a stale Sent response from an old queued send after recipients are saved',async()=>{
   const f=await fixture();const old=await f.assign();const save=await recipientSaver(f);
@@ -112,7 +117,7 @@ describe('restart from current sheet status when saving recipients',()=>{
   const f=await fixture();const message=await f.assign();const save=await recipientSaver(f);
   if(type==='send')await db.message.update({where:{id:message.id},data:{status:'PROCESSING',lastAttemptAt:new Date()}});
   else await db.job.create({data:{organizationId:'legacy',type:'WRITEBACK',entityId:f.lead.id,key:'active-write',status:'PROCESSING'}});
-  await expect(save()).rejects.toMatchObject({code:'SHEET_BUSY'});
+  await expect(save()).resolves.toMatchObject({saved:true,pending:true});
   expect(await db.assignment.findUniqueOrThrow({where:{id:message.assignmentId}})).toMatchObject({active:true});
  });
 });
